@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Draggable entry, stop and target lines</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+@font-face{font-family:'Kibernetyk Mono';src:url(/_blob/5ba9d6a18f9cfa481c89dfa6755ef098) format('truetype');font-weight:400;font-style:normal;font-display:swap}
+body{margin:0}
+button{font-family:Inter,system-ui,sans-serif;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible{outline:2px solid #6cb6ff;outline-offset:2px}
+</style>
+</helmet>
+<div style="width:1200px;height:720px;box-sizing:border-box;padding:20px;background:#0d1117;color:#e6edf3;font-family:Inter,system-ui,sans-serif;display:flex;gap:16px">
+
+  <div style="flex:1;min-width:0;background:#151b23;border:1px solid #263041;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px">
+    <div style="display:flex;align-items:center;gap:12px;height:30px;white-space:nowrap">
+      <span style="font-family:'Kibernetyk Mono',monospace;font-size:13px;padding:2px 8px;border-radius:5px;border:1px solid #6cb6ff;color:#6cb6ff">10s</span>
+      <span style="font-family:'Kibernetyk Mono',monospace;font-size:15px">ABCD</span>
+      <span style="font-family:'Kibernetyk Mono',monospace;font-size:15px;color:#3fb97f">5.70</span>
+      <span style="flex:1"></span>
+      <span style="font-size:12px;font-weight:700;letter-spacing:1.3px;padding:3px 10px;border-radius:999px;border:1px solid {{modeColor}};color:{{modeColor}}">{{modeLabel}}</span>
+    </div>
+    <div style="font-size:13px;color:#8b98a9">Drag a pill on the price axis. With a pill focused, use ↑ ↓ (Shift = 5 ticks).</div>
+
+    <div onMouseMove="{{onMove}}" onMouseUp="{{onUp}}" onMouseLeave="{{onUp}}" style="position:relative;display:flex;height:560px;user-select:none;touch-action:none">
+      <div style="position:relative;flex:1;min-width:0;background:#0d1117;border-radius:6px;overflow:hidden">
+        <svg viewBox="0 0 642 560" preserveAspectRatio="none" role="img" aria-label="10 second candlestick chart" style="position:absolute;top:0;left:0;width:100%;height:100%;display:block">
+          <path d="{{grid}}" fill="none" stroke="#1c2430" stroke-width="1" vector-effect="non-scaling-stroke"/>
+          <path d="{{wickUp}}" fill="none" stroke="#3fb97f" stroke-width="1" vector-effect="non-scaling-stroke"/>
+          <path d="{{wickDn}}" fill="none" stroke="#f0646e" stroke-width="1" vector-effect="non-scaling-stroke"/>
+          <path d="{{bodyUp}}" fill="#3fb97f"/>
+          <path d="{{bodyDn}}" fill="#f0646e"/>
+        </svg>
+        <div style="position:absolute;left:0;right:0;top:50%;height:0;border-top:1px dotted #8b98a9"></div>
+        <div style="position:absolute;left:0;right:0;top:{{riskTop}}%;height:{{riskH}}%;background:rgba(240,100,110,0.10)"></div>
+        <div style="position:absolute;left:0;right:0;top:{{rewTop}}%;height:{{rewH}}%;background:rgba(63,185,127,0.10)"></div>
+        <sc-for list="{{lines}}" as="l" hint-placeholder-count="3">
+          <div style="position:absolute;left:0;right:0;top:{{l.top}}%;height:0;border-top:{{l.border}}"></div>
+          <div style="position:absolute;left:10px;top:{{l.top}}%;transform:translateY(-120%);padding:2px 8px;border-radius:5px;background:#0d1117;border:1px solid {{l.color}};color:{{l.chipColor}};font-family:'Kibernetyk Mono',monospace;font-size:12px;white-space:nowrap">{{l.chip}}</div>
+        </sc-for>
+      </div>
+      <div style="position:relative;width:134px;font-family:'Kibernetyk Mono',monospace;font-size:12px;color:#8b98a9">
+        <span style="position:absolute;left:6px;top:12.5%;transform:translateY(-50%)">6.00</span>
+        <span style="position:absolute;left:6px;top:37.5%;transform:translateY(-50%)">5.80</span>
+        <span style="position:absolute;left:6px;top:62.5%;transform:translateY(-50%)">5.60</span>
+        <span style="position:absolute;left:6px;top:87.5%;transform:translateY(-50%)">5.40</span>
+        <span style="position:absolute;left:6px;top:50%;transform:translateY(-50%);padding:1px 5px;border-radius:3px;background:#3fb97f;color:#0d1117">5.70</span>
+        <sc-for list="{{lines}}" as="l" hint-placeholder-count="3">
+          <button type="button" aria-label="{{l.aria}}" onMouseDown="{{l.down}}" onKeyDown="{{l.key}}" style="position:absolute;right:0;top:{{l.top}}%;transform:translateY(-50%);width:90px;height:28px;padding:0;border-radius:6px;border:{{l.handleBorder}};background:{{l.color}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:{{l.cursor}}">{{l.tag}}</button>
+        </sc-for>
+      </div>
+    </div>
+  </div>
+
+  <div style="width:340px;flex:none;background:#151b23;border:1px solid #263041;border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:14px">
+    <span style="font-size:12px;letter-spacing:1.2px;color:#8b98a9;font-weight:600">{{panelTitle}}</span>
+
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <span style="font-size:13px;color:#8b98a9">Risk per trade</span>
+      <span style="display:flex;align-items:center;gap:8px">
+        <button type="button" disabled="{{riskDis}}" onClick="{{riskDown}}" aria-label="Lower risk" style="width:36px;height:36px;border-radius:8px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:18px">−</button>
+        <span style="font-family:'Kibernetyk Mono',monospace;font-size:18px;min-width:64px;text-align:center">${{riskText}}</span>
+        <button type="button" disabled="{{riskDis}}" onClick="{{riskUp}}" aria-label="Raise risk" style="width:36px;height:36px;border-radius:8px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:18px">+</button>
+      </span>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:2px;font-family:'Kibernetyk Mono',monospace;font-size:14px">
+      <div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #1f2733"><span style="color:#6cb6ff">Entry</span><span>{{entryText}}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #1f2733"><span style="color:#f0883e">Stop</span><span>{{stopText}}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #1f2733"><span style="color:#7ee2b0">Take profit</span><span>{{tpText}}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #1f2733"><span style="color:#8b98a9">Shares</span><span style="color:{{sharesColor}}">{{shares}}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #1f2733"><span style="color:#8b98a9">Risk</span><span style="color:#f0646e">{{riskD}}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #1f2733"><span style="color:#8b98a9">Reward</span><span style="color:#3fb97f">{{rewD}}</span></div>
+      <div style="display:flex;justify-content:space-between;padding:7px 0"><span style="color:#8b98a9">Reward : risk</span><span>{{rr}}</span></div>
+    </div>
+
+    <sc-if value="{{isDraft}}" hint-placeholder-val="{{true}}">
+      <button type="button" disabled="{{buyDis}}" onClick="{{buy}}" style="min-height:48px;border-radius:10px;border:1px solid #3fb97f;background:rgba(63,185,127,0.18);color:#7ee2b0;font-size:15px;font-weight:700">{{buyLabel}}</button>
+    </sc-if>
+    <sc-if value="{{isOpen}}" hint-placeholder-val="{{false}}">
+      <div style="display:flex;justify-content:space-between;font-family:'Kibernetyk Mono',monospace;font-size:14px"><span style="color:#8b98a9">Unrealized</span><span style="color:#3fb97f">{{unreal}}</span></div>
+      <button type="button" onClick="{{flatten}}" style="min-height:48px;border-radius:10px;border:1px solid #f0646e;background:rgba(240,100,110,0.16);color:#ff9aa2;font-size:15px;font-weight:700">Flatten</button>
+    </sc-if>
+
+    <div style="display:flex;gap:8px">
+      <button type="button" onClick="{{toggleLock}}" style="flex:1;min-height:44px;border-radius:8px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:13px">{{lockLabel}}</button>
+      <button type="button" onClick="{{reset}}" style="flex:1;min-height:44px;border-radius:8px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:13px">Reset</button>
+    </div>
+
+    <div role="status" aria-live="polite" style="margin-top:auto;font-size:13px;line-height:19px;color:{{msgColor}}">{{msg}}</div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1200,"height":720}}'>
+class Component extends DCLogic {
+  constructor(...a) {
+    super(...a);
+    this.timers = [];
+    this.state = { mode: 'draft', entry: 5.70, stop: 5.58, tp: 5.94, risk: 50, drag: null, locked: false,
+      pend: { stop: false, tp: false }, fill: null, msg: 'Draft only. Nothing has been sent to the broker.' };
+  }
+  componentWillUnmount() { this.timers.forEach(clearTimeout); }
+
+  render_consts() { return { LO: 5.30, HI: 6.10, T: 0.01, MAXSH: 1000, LAST: 5.70 }; }
+  clampPrice(id, p, st) {
+    const { LO, HI, T } = this.render_consts();
+    p = Math.round(p * 100) / 100;
+    const entry = st.mode === 'open' ? st.fill.entry : st.entry;
+    if (id === 'entry') return Math.round(Math.min(Math.max(p, st.stop + T), st.tp - T) * 100) / 100;
+    if (id === 'stop') return Math.round(Math.min(Math.max(p, LO), entry - T) * 100) / 100;
+    return Math.round(Math.max(Math.min(p, HI), entry + T) * 100) / 100;
+  }
+  setPrice(id, p, commit) {
+    const st = this.state;
+    const v = this.clampPrice(id, p, st);
+    if (v === st[id]) return;
+    this.setState({ [id]: v });
+    if (commit && st.mode === 'open') this.sendModify(id, v);
+  }
+  sendModify(id, v) {
+    const name = id === 'stop' ? 'Stop' : 'Take profit';
+    this.setState({ pend: { ...this.state.pend, [id]: true }, msg: name + ' moved to ' + v.toFixed(2) + '. Modify sent, waiting for TWS to confirm...' });
+    const t = setTimeout(() => {
+      this.setState({ pend: { ...this.state.pend, [id]: false }, msg: name + ' confirmed at ' + this.state[id].toFixed(2) + '.' });
+    }, 900);
+    this.timers.push(t);
+  }
+
+  renderVals() {
+    const { LO, HI, MAXSH, LAST } = this.render_consts();
+    const R = HI - LO, W = 642, H = 560;
+    const st = this.state, open = st.mode === 'open';
+    const fmt = (n) => n.toLocaleString('en-US');
+    const money = (v) => (v < 0 ? '−' : '+') + '$' + Math.abs(v).toFixed(2);
+    const f1 = (n) => n.toFixed(1);
+    const y = (p) => (HI - p) / R * H;
+
+    // static candles (seeded)
+    let t = 17; const rnd = () => { t += 0x6D2B79F5; let r = Math.imul(t ^ t >>> 15, 1 | t); r ^= r + Math.imul(r ^ r >>> 7, 61 | r); return ((r ^ r >>> 14) >>> 0) / 4294967296; };
+    const n = 60, cs = []; let p = 0;
+    for (let i = 0; i < n; i++) { const o = p, c = o + (rnd() - 0.47) * 0.035; cs.push({ o, c, h: Math.max(o, c) + rnd() * 0.018, l: Math.min(o, c) - rnd() * 0.018 }); p = c; }
+    const sh = LAST - cs[n - 1].c; cs.forEach(c => { c.o += sh; c.c += sh; c.h += sh; c.l += sh; });
+    const step = W / n, bw = step * 0.62; let wu = '', wd = '', bu = '', bd = '';
+    cs.forEach((c, i) => { const xc = (i + 0.5) * step, x0 = xc - bw / 2, x1 = xc + bw / 2, yt = y(Math.max(c.o, c.c)), yb = Math.max(y(Math.min(c.o, c.c)), yt + 1);
+      const wick = 'M' + f1(xc) + ' ' + f1(y(c.h)) + 'V' + f1(y(c.l)), body = 'M' + f1(x0) + ' ' + f1(yt) + 'H' + f1(x1) + 'V' + f1(yb) + 'H' + f1(x0) + 'Z';
+      if (c.c >= c.o) { wu += wick; bu += body; } else { wd += wick; bd += body; } });
+    let grid = ''; [5.40, 5.60, 5.80, 6.00].forEach(g => { grid += 'M0 ' + f1(y(g)) + 'H' + W; });
+
+    // order numbers
+    const entryP = open ? st.fill.entry : st.entry;
+    const shares = open ? st.fill.qty : Math.floor(st.risk / (entryP - st.stop));
+    const riskDv = shares * (entryP - st.stop), rewDv = shares * (st.tp - entryP);
+    const tooBig = !open && shares > MAXSH;
+    const rrv = rewDv / riskDv;
+
+    const mk = (id, label, color, chipColor, price) => {
+      const pend = id !== 'entry' && st.pend[id];
+      const draggable = !st.locked && !(id === 'entry' && open);
+      const solid = open || false;
+      let chip = label + ' ' + price.toFixed(2);
+      if (id === 'stop') chip += ' · ' + money(-riskDv).replace('+', '−') + (tooBig ? ' · too large' : '');
+      if (id === 'tp') chip += ' · ' + money(rewDv) + ' · ' + rrv.toFixed(1) + 'R';
+      if (id === 'entry') chip += open ? ' · filled' : ' · limit';
+      if (pend) chip += ' · pending';
+      const dashed = !(open && id !== 'entry') || pend ? 'dashed' : 'solid';
+      return {
+        top: (y(price) / H * 100).toFixed(2), color, chipColor, chip,
+        border: '2px ' + (id === 'entry' && open ? 'solid' : dashed) + ' ' + color,
+        tag: label.toUpperCase() + ' ' + price.toFixed(2), aria: label + ' line at ' + price.toFixed(2) + (draggable ? ', drag or use arrow keys' : ', locked'),
+        cursor: draggable ? 'ns-resize' : 'default', handleBorder: pend ? '2px dashed #0d1117' : '1px solid rgba(0,0,0,0.3)',
+        down: (e) => { if (!draggable) return; e.preventDefault(); this.setState({ drag: id }); },
+        key: (e) => { if (!draggable) return; const d = e.key === 'ArrowUp' ? 1 : e.key === 'ArrowDown' ? -1 : 0; if (!d) return; e.preventDefault(); this.setPrice(id, this.state[id] + d * (e.shiftKey ? 0.05 : 0.01), true); }
+      };
+    };
+    const lines = [
+      mk('tp', 'Target', '#7ee2b0', '#7ee2b0', st.tp),
+      mk('entry', 'Entry', '#6cb6ff', '#6cb6ff', entryP),
+      mk('stop', 'Stop', '#f0883e', '#f0883e', st.stop)
+    ];
+
+    return {
+      grid, wickUp: wu, wickDn: wd, bodyUp: bu, bodyDn: bd, lines,
+      riskTop: (y(entryP) / H * 100).toFixed(2), riskH: ((entryP - st.stop) / R * 100).toFixed(2),
+      rewTop: (y(st.tp) / H * 100).toFixed(2), rewH: ((st.tp - entryP) / R * 100).toFixed(2),
+      onMove: (e) => { const d = this.state.drag; if (!d) return; const r = e.currentTarget.getBoundingClientRect(); const ratio = (e.clientY - r.top) / r.height; this.setPrice(d, HI - ratio * R, false); },
+      onUp: () => { const d = this.state.drag; if (!d) return; this.setState({ drag: null }); if (this.state.mode === 'open' && d !== 'entry') this.sendModify(d, this.state[d]); },
+      mode: st.mode, modeLabel: open ? 'LIVE POSITION' : 'DRAFT ORDER', modeColor: open ? '#3fb97f' : '#e3b341',
+      panelTitle: open ? 'OPEN POSITION · LONG' : 'NEW ORDER · BUY',
+      isDraft: !open, isOpen: open,
+      riskDis: open, riskText: String(st.risk),
+      riskDown: () => this.setState({ risk: Math.max(10, st.risk - 10) }), riskUp: () => this.setState({ risk: Math.min(200, st.risk + 10) }),
+      entryText: entryP.toFixed(2) + (open ? '' : ' limit'), stopText: st.stop.toFixed(2), tpText: st.tp.toFixed(2),
+      shares: fmt(shares), sharesColor: tooBig ? '#f0646e' : '#e6edf3',
+      riskD: '−$' + riskDv.toFixed(2), rewD: '+$' + rewDv.toFixed(2), rr: rrv.toFixed(2) + ' R',
+      unreal: money(shares * (LAST - entryP)),
+      buyDis: tooBig, buyLabel: 'Buy ' + fmt(shares) + ' @ ' + entryP.toFixed(2) + ' + stop + target',
+      buy: () => { if (tooBig || shares < 1) return; this.setState({ mode: 'open', fill: { entry: st.entry, qty: shares }, pend: { stop: false, tp: false }, msg: 'Bracket sent and filled: ' + fmt(shares) + ' @ ' + st.entry.toFixed(2) + '. Stop and target are live; drag them to modify.' }); },
+      flatten: () => this.setState({ mode: 'draft', fill: null, entry: 5.70, stop: 5.58, tp: 5.94, pend: { stop: false, tp: false }, msg: 'Position flattened. Stop and target cancelled.' }),
+      reset: () => this.setState({ mode: 'draft', fill: null, entry: 5.70, stop: 5.58, tp: 5.94, risk: 50, drag: null, pend: { stop: false, tp: false }, msg: 'Draft only. Nothing has been sent to the broker.' }),
+      toggleLock: () => this.setState({ locked: !st.locked, msg: st.locked ? 'Lines unlocked.' : 'Lines locked: dragging is disabled.' }),
+      lockLabel: st.locked ? 'Unlock lines' : 'Lock lines',
+      msg: tooBig ? 'Stop too tight: ' + fmt(shares) + ' sh exceeds the ' + fmt(MAXSH) + ' sh size limit. Move the stop lower or reduce risk.' : st.msg,
+      msgColor: tooBig ? '#ff9aa2' : '#8b98a9'
+    };
+  }
+}
+</script>
+</body>
+</html>

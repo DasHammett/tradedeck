@@ -1,0 +1,488 @@
+//! Candlestick charts: drawing, mouse pan and zoom, crosshair, and simple annotations
+//! (horizontal levels and trend lines, stored in price and time so they follow every timeframe).
+
+use crate::market::Tf;
+use crate::model::Candle;
+use crate::theme::*;
+use crate::timefmt::*;
+use eframe::egui;
+use egui::{Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Annot {
+    HLine { price: f64 },
+    Trend { t1: f64, p1: f64, t2: f64, p2: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Tool {
+    #[default]
+    None,
+    HLine,
+    Trend,
+}
+
+/// First point of a trend line that is waiting for its second click.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    pub slot: usize,
+    pub t: f64,
+    pub price: f64,
+}
+
+/// Which part of the history a chart shows. `visible == 0` means "the default for this timeframe".
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChartView {
+    pub visible: f32,
+    /// How many bars the newest bar is scrolled left of the right edge (0 = latest bar at the edge).
+    pub offset: f32,
+    /// Manual price range (low, high) set by dragging the price axis. None = autoscale.
+    pub manual: Option<(f64, f64)>,
+}
+
+pub struct ChartCtl<'a> {
+    pub views: &'a mut [ChartView; 4],
+    pub annots: &'a mut Vec<Annot>,
+    pub tool: &'a mut Tool,
+    pub pending: &'a mut Option<Pending>,
+}
+
+pub struct ChartOut {
+    pub picked: Option<Tf>,
+    pub hovered: bool,
+    pub annots_changed: bool,
+}
+
+const ANNOT_COLOR: Color32 = AMBER;
+const BADGE_FILL: Color32 = Color32::from_rgb(0xf5, 0xb3, 0x24);
+const BADGE_TEXT: Color32 = Color32::from_rgb(0x15, 0x19, 0x20);
+/// Vertical nudge (fraction of font size) that puts capitals in the middle of the box.
+const BADGE_DY: f32 = 0.18;
+
+/// The ticker in a rounded, tinted box so it is obvious which symbol a panel shows.
+pub fn ticker_badge(ui: &mut Ui, sym: &str, size: f32) {
+    let galley = ui.painter().layout_no_wrap(sym.to_string(), mono(size), BADGE_TEXT);
+    let pad = Vec2::new(9.0, 3.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), BADGE_FILL);
+    // Centre the capital letters (not the full line box) between top and bottom.
+    let pos = Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0 + size * BADGE_DY);
+    p.galley(pos, galley.clone(), BADGE_TEXT);
+    // faux bold
+    p.galley(pos + Vec2::new(0.7, 0.0), galley, BADGE_TEXT);
+}
+
+/// Panel header used by depth and T&S: ticker badge, title and a note.
+pub fn panel_header(ui: &mut Ui, sym: &str, text: &str, note: &str) {
+    ui.horizontal(|ui| {
+        ticker_badge(ui, sym, 15.0);
+        ui.add_space(2.0);
+        ui.label(RichText::new(text).strong().size(15.0));
+        ui.label(RichText::new(note).size(12.0).color(MUTED));
+    });
+}
+
+/// Axis labels: (x, text, is a day boundary). Intraday labels are Eastern wall-clock times.
+fn time_labels(candles: &[Candle], tf: Tf, x_of: impl Fn(usize) -> f32) -> Vec<(f32, String, bool)> {
+    let mut out: Vec<(f32, String, bool)> = vec![];
+    let n = candles.len();
+    if n < 2 {
+        return out;
+    }
+    let px = x_of(1) - x_of(0);
+    let min_gap = 64.0;
+    if tf == Tf::D1 {
+        let k = (min_gap / px).ceil().max(1.0) as usize;
+        for i in (0..n).rev().step_by(k) {
+            out.push((x_of(i), utc_date(candles[i].t), false));
+        }
+        return out;
+    }
+    let steps = [30u64, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14_400, 28_800];
+    let step = steps.iter().copied().find(|s| *s as f32 / tf.secs() as f32 * px >= min_gap).unwrap_or(28_800);
+    let mut last_x = f32::MIN;
+    for i in 1..n {
+        let (t, prev) = (candles[i].t, candles[i - 1].t);
+        let x = x_of(i);
+        let new_day = et_day(t) != et_day(prev);
+        let crossed = et_wall(t).div_euclid(step as i64) != et_wall(prev).div_euclid(step as i64);
+        if (new_day || crossed) && x - last_x >= min_gap * 0.85 {
+            out.push((x, if new_day { et_date(t) } else { et_hm(t) }, new_day));
+            last_x = x;
+        }
+    }
+    out
+}
+
+/// Fractional bar index of a time (bars sit at integer indexes). Beyond the last bar it extrapolates.
+pub fn idx_of_time(candles: &[Candle], tf: Tf, t: f64) -> f32 {
+    let n = candles.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let secs = tf.secs() as f64;
+    let i = candles.partition_point(|c| c.t as f64 <= t);
+    if i == 0 {
+        return (-((candles[0].t as f64 - t) / secs)) as f32;
+    }
+    let i = i - 1;
+    if i + 1 >= n {
+        return (i as f64 + (t - candles[i].t as f64) / secs) as f32;
+    }
+    let span = (candles[i + 1].t - candles[i].t) as f64;
+    (i as f64 + ((t - candles[i].t as f64) / span.max(1.0)).clamp(0.0, 1.0)) as f32
+}
+
+/// Inverse of `idx_of_time`.
+pub fn time_of_idx(candles: &[Candle], tf: Tf, idx: f32) -> f64 {
+    let n = candles.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let secs = tf.secs() as f64;
+    if idx <= 0.0 {
+        return candles[0].t as f64 + idx as f64 * secs;
+    }
+    let i = idx.floor() as usize;
+    if i + 1 >= n {
+        return candles[n - 1].t as f64 + (idx as f64 - (n - 1) as f64) * secs;
+    }
+    candles[i].t as f64 + (idx as f64 - i as f64) * (candles[i + 1].t - candles[i].t) as f64
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 < 1e-6 {
+        return (p - a).length();
+    }
+    let t = (((p - a).x * ab.x + (p - a).y * ab.y) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Candle], note: &str, typing: &str, ctl: &mut ChartCtl) -> ChartOut {
+    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false };
+
+    // ---- header: ticker, timeframe, state, annotation tools
+    ui.horizontal(|ui| {
+        ticker_badge(ui, symbol, 16.0);
+        ui.add_space(4.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().button_padding = Vec2::new(10.0, 3.0);
+            let v = ui.visuals_mut();
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                w.weak_bg_fill = BLUE.gamma_multiply(0.14);
+                w.bg_fill = BLUE.gamma_multiply(0.14);
+                w.bg_stroke = Stroke::new(1.2, BLUE);
+                w.fg_stroke = Stroke::new(1.0, BLUE);
+                w.corner_radius = CornerRadius::same(8);
+            }
+            ui.menu_button(RichText::new(tf.label()).strong().size(16.0).color(BLUE), |ui| {
+                for t in Tf::ALL {
+                    if ui.selectable_label(t == tf, RichText::new(t.label()).size(14.0)).clicked() {
+                        out.picked = Some(t);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if !note.is_empty() {
+            ui.label(RichText::new(note).size(12.0).color(MUTED));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button(RichText::new("Clear").size(12.0)).on_hover_text("Remove all lines on this symbol (Ctrl+Delete). Right-click a single line to remove just that one.").clicked() && !ctl.annots.is_empty() {
+                ctl.annots.clear();
+                out.annots_changed = true;
+            }
+            for (tool, label, tip) in [(Tool::Trend, "Trend", "Trend line: click two points (Ctrl+T)"), (Tool::HLine, "Level", "Horizontal level: click a price (Ctrl+H)")] {
+                let on = *ctl.tool == tool;
+                if ui.selectable_label(on, RichText::new(label).size(12.0)).on_hover_text(tip).clicked() {
+                    *ctl.tool = if on { Tool::None } else { tool };
+                    *ctl.pending = None;
+                }
+            }
+        });
+    });
+
+    // ---- body
+    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    out.hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(6), BG);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    let n = candles.len();
+    if n == 0 {
+        p.text(rect.center(), Align2::CENTER_CENTER, "no data yet", mono(13.0), MUTED);
+        typing_overlay(&p, rect, typing, out.hovered);
+        return out;
+    }
+    let axis_w = 56.0;
+    let plot = Rect::from_min_max(rect.min, Pos2::new(rect.max.x - axis_w, rect.max.y - 18.0));
+    let pc = p.with_clip_rect(plot);
+    let axis_rect = Rect::from_min_max(Pos2::new(plot.max.x, rect.min.y), Pos2::new(rect.max.x, plot.max.y));
+    let axis = ui.interact(axis_rect, ui.id().with(("axis", slot)), Sense::click_and_drag());
+    if axis.hovered() || axis.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+
+    // ---- pan and zoom
+    let view = &mut ctl.views[slot];
+    let max_vis = (n as f32).max(8.0);
+    let mut vis = if view.visible <= 0.0 { tf.visible() as f32 } else { view.visible }.clamp(8.0, max_vis);
+    let pointer = resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()));
+    let in_plot = out.hovered && pointer.is_some_and(|q| plot.contains(q));
+    if resp.dragged() {
+        view.offset += resp.drag_delta().x / (plot.width() / vis);
+    }
+    if in_plot {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0 {
+            if let Some(q) = pointer {
+                let f = ((q.x - plot.min.x) / plot.width()).clamp(0.0, 1.0);
+                let first = n as f32 - view.offset - vis;
+                let anchor = first + f * vis;
+                let new_vis = (vis * (1.0 - scroll * 0.0015).clamp(0.6, 1.6)).clamp(8.0, max_vis);
+                view.offset = n as f32 - (anchor - f * new_vis + new_vis);
+                vis = new_vis;
+            }
+        }
+    }
+    if resp.double_clicked() {
+        *view = ChartView::default();
+        vis = tf.visible() as f32;
+        vis = vis.clamp(8.0, max_vis);
+    }
+    view.offset = view.offset.clamp(-vis * 0.5, (n as f32 - 4.0).max(0.0));
+    view.visible = vis;
+    let offset = view.offset;
+    let step = plot.width() / vis;
+    let first_f = n as f32 - offset - vis;
+    let x_of_f = |i: f32| plot.min.x + (i - first_f + 0.5) * step;
+    let i_start = (first_f.floor().max(0.0) as usize).min(n - 1);
+    let i_end = ((first_f + vis).ceil().max(1.0) as usize).min(n).max(i_start + 1);
+    let shown = &candles[i_start..i_end];
+
+    // ---- scales from what is on screen
+    let vmax = shown.iter().map(|c| c.v).fold(0.0_f64, f64::max).max(1e-9);
+    let price_h = plot.height() * 0.82;
+    let lo = shown.iter().map(|c| c.l).fold(f64::MAX, f64::min);
+    let hi = shown.iter().map(|c| c.h).fold(f64::MIN, f64::max);
+    let pad = ((hi - lo) * 0.08).max(hi.abs() * 0.0005).max(0.005);
+    let (mut pl, mut ph) = (lo - pad, hi + pad);
+    {
+        // Price axis: drag to stretch / squeeze the price range (turns autoscale off), double-click to go back to auto.
+        let v = &mut ctl.views[slot];
+        if axis.double_clicked() {
+            v.manual = None;
+        }
+        if axis.drag_started() && v.manual.is_none() {
+            v.manual = Some((pl, ph));
+        }
+        if let Some((ml, mh)) = &mut v.manual {
+            if axis.dragged() {
+                let c = (*ml + *mh) / 2.0;
+                let half = ((*mh - *ml) / 2.0 * (-(axis.drag_delta().y as f64) * 0.006).exp()).max(1e-4);
+                *ml = c - half;
+                *mh = c + half;
+            }
+            if resp.dragged() {
+                let sh = resp.drag_delta().y as f64 / price_h as f64 * (*mh - *ml);
+                *ml += sh;
+                *mh += sh;
+            }
+            pl = *ml;
+            ph = *mh;
+        }
+    }
+    let y = |price: f64| plot.min.y + (1.0 - ((price - pl) / (ph - pl)) as f32) * price_h;
+    let price_at = |yy: f32| pl + (1.0 - ((yy - plot.min.y) / price_h) as f64) * (ph - pl);
+
+    for k in 1..=4 {
+        let price = ph - (ph - pl) * k as f64 / 5.0;
+        let yy = plot.min.y + price_h * k as f32 / 5.0;
+        p.line_segment([Pos2::new(plot.min.x, yy), Pos2::new(plot.max.x, yy)], Stroke::new(1.0, GRID));
+        p.text(Pos2::new(rect.max.x - 4.0, yy), Align2::RIGHT_CENTER, fmt_price(price), mono(13.0), MUTED);
+    }
+    for (x, text, day) in time_labels(shown, tf, |i| x_of_f((i_start + i) as f32)) {
+        if x < plot.min.x + 18.0 || x > plot.max.x - 18.0 {
+            continue;
+        }
+        p.line_segment([Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)], Stroke::new(1.0, if day { BORDER } else { GRID }));
+        p.text(Pos2::new(x, plot.max.y + 9.0), Align2::CENTER_CENTER, text, mono(11.0), if day { TEXT } else { MUTED });
+    }
+
+    if ctl.views[slot].manual.is_some() {
+        let chip = Rect::from_center_size(Pos2::new(rect.max.x - 28.0, plot.max.y + 9.0), Vec2::new(40.0, 14.0));
+        let r = ui.interact(chip, ui.id().with(("auto", slot)), Sense::click());
+        p.rect_filled(chip, CornerRadius::same(3), if r.hovered() { BLUE.gamma_multiply(0.35) } else { BLUE.gamma_multiply(0.18) });
+        p.text(chip.center(), Align2::CENTER_CENTER, "auto", mono(10.0), BLUE);
+        if r.clicked() {
+            ctl.views[slot].manual = None;
+        }
+        r.on_hover_text("Price scale is manual. Click (or double-click the axis) for autoscale.");
+    }
+
+    // ---- candles and volume
+    for (k, c) in shown.iter().enumerate() {
+        let x = x_of_f((i_start + k) as f32);
+        let col = if c.c >= c.o { GREEN } else { RED };
+        pc.line_segment([Pos2::new(x, y(c.h)), Pos2::new(x, y(c.l))], Stroke::new(1.0, col));
+        let (a, b) = (y(c.o.max(c.c)), y(c.o.min(c.c)).max(y(c.o.max(c.c)) + 1.0));
+        let hw = (step * 0.3).max(0.5);
+        pc.rect_filled(Rect::from_min_max(Pos2::new(x - hw, a), Pos2::new(x + hw, b)), 0.0, col);
+        let vh = (c.v / vmax) as f32 * plot.height() * 0.14;
+        pc.rect_filled(Rect::from_min_max(Pos2::new(x - hw, plot.max.y - vh), Pos2::new(x + hw, plot.max.y)), 0.0, col.gamma_multiply(0.3));
+    }
+    let last = &candles[n - 1];
+    if i_end == n {
+        let yy = y(last.c).clamp(plot.min.y + 8.0, plot.min.y + price_h);
+        let col = if last.c >= last.o { GREEN } else { RED };
+        pc.line_segment([Pos2::new(plot.min.x, yy), Pos2::new(plot.max.x, yy)], Stroke::new(1.0, col.gamma_multiply(0.45)));
+        let tag = Rect::from_center_size(Pos2::new(rect.max.x - 28.0, yy), Vec2::new(52.0, 18.0));
+        p.rect_filled(tag, CornerRadius::same(3), col);
+        p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(last.c), mono(13.0), BG);
+    }
+
+    // ---- annotations
+    let to_pos = |t: f64, price: f64| Pos2::new(x_of_f(idx_of_time(candles, tf, t)), y(price));
+    let stroke = Stroke::new(1.5, ANNOT_COLOR);
+    for a in ctl.annots.iter() {
+        match *a {
+            Annot::HLine { price } => {
+                let yy = y(price);
+                pc.line_segment([Pos2::new(plot.min.x, yy), Pos2::new(plot.max.x, yy)], stroke);
+                if yy > plot.min.y + 6.0 && yy < plot.max.y - 6.0 {
+                    let tag = Rect::from_center_size(Pos2::new(rect.max.x - 28.0, yy), Vec2::new(52.0, 18.0));
+                    p.rect_filled(tag, CornerRadius::same(3), ANNOT_COLOR);
+                    p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price), mono(13.0), BG);
+                }
+            }
+            Annot::Trend { t1, p1, t2, p2 } => {
+                let (a, b) = (to_pos(t1, p1), to_pos(t2, p2));
+                pc.line_segment([a, b], stroke);
+                pc.circle_filled(a, 3.5, ANNOT_COLOR);
+                pc.circle_filled(b, 3.5, ANNOT_COLOR);
+            }
+        }
+    }
+    if let (Some(pd), Some(q)) = (*ctl.pending, pointer) {
+        if pd.slot == slot && plot.contains(q) {
+            pc.line_segment([to_pos(pd.t, pd.price), q], Stroke::new(1.5, ANNOT_COLOR.gamma_multiply(0.6)));
+            pc.circle_filled(to_pos(pd.t, pd.price), 3.5, ANNOT_COLOR);
+        }
+    }
+
+    // ---- crosshair
+    if in_plot {
+        if let Some(q) = pointer {
+            let cross = Stroke::new(1.0, MUTED.gamma_multiply(0.55));
+            pc.line_segment([Pos2::new(plot.min.x, q.y), Pos2::new(plot.max.x, q.y)], cross);
+            pc.line_segment([Pos2::new(q.x, plot.min.y), Pos2::new(q.x, plot.max.y)], cross);
+            let tag = Rect::from_center_size(Pos2::new(rect.max.x - 28.0, q.y), Vec2::new(52.0, 18.0));
+            p.rect_filled(tag, CornerRadius::same(3), BLUE);
+            p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price_at(q.y)), mono(13.0), BG);
+            let idx = first_f + (q.x - plot.min.x) / step - 0.5;
+            let t = time_of_idx(candles, tf, idx);
+            let label = if tf == Tf::D1 { utc_date(t.max(0.0) as u64) } else { format!("{} {}", et_date(t.max(0.0) as u64), et_hm(t.max(0.0) as u64)) };
+            let w = label.len() as f32 * 7.4 + 12.0;
+            let tag = Rect::from_center_size(Pos2::new(q.x.clamp(plot.min.x + w / 2.0, plot.max.x - w / 2.0), plot.max.y + 9.0), Vec2::new(w, 17.0));
+            p.rect_filled(tag, CornerRadius::same(3), BLUE);
+            p.text(tag.center(), Align2::CENTER_CENTER, label, mono(11.0), BG);
+            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Crosshair });
+        }
+    }
+
+    // ---- clicking: place annotations / delete the nearest one
+    if resp.clicked() && *ctl.tool != Tool::None {
+        if let Some(q) = resp.interact_pointer_pos().filter(|q| plot.contains(*q)) {
+            let price = price_at(q.y);
+            let t = time_of_idx(candles, tf, first_f + (q.x - plot.min.x) / step - 0.5);
+            match *ctl.tool {
+                Tool::HLine => {
+                    ctl.annots.push(Annot::HLine { price });
+                    *ctl.tool = Tool::None;
+                    out.annots_changed = true;
+                }
+                Tool::Trend => match ctl.pending.take() {
+                    Some(pd) if pd.slot == slot => {
+                        ctl.annots.push(Annot::Trend { t1: pd.t, p1: pd.price, t2: t, p2: price });
+                        *ctl.tool = Tool::None;
+                        out.annots_changed = true;
+                    }
+                    _ => *ctl.pending = Some(Pending { slot, t, price }),
+                },
+                Tool::None => {}
+            }
+        }
+    }
+    if resp.secondary_clicked() {
+        if let Some(q) = resp.interact_pointer_pos().filter(|q| plot.contains(*q)) {
+            let best = ctl
+                .annots
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let d = match *a {
+                        Annot::HLine { price } => (y(price) - q.y).abs(),
+                        Annot::Trend { t1, p1, t2, p2 } => dist_to_segment(q, to_pos(t1, p1), to_pos(t2, p2)),
+                    };
+                    (i, d)
+                })
+                .filter(|(_, d)| *d <= 8.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((i, _)) = best {
+                ctl.annots.remove(i);
+                out.annots_changed = true;
+            }
+        }
+    }
+
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    typing_overlay(&p, rect, typing, out.hovered);
+    out
+}
+
+pub fn typing_overlay(p: &egui::Painter, rect: Rect, typing: &str, hovered: bool) {
+    if !hovered || typing.is_empty() {
+        return;
+    }
+    let box_ = Rect::from_min_size(rect.min + Vec2::new(12.0, 12.0), Vec2::new(170.0, 58.0));
+    p.rect_filled(box_, CornerRadius::same(6), CARD);
+    p.rect_stroke(box_, CornerRadius::same(6), Stroke::new(1.5, BLUE), StrokeKind::Inside);
+    p.text(box_.min + Vec2::new(10.0, 6.0), Align2::LEFT_TOP, format!("{typing}_"), mono(24.0), TEXT);
+    p.text(box_.min + Vec2::new(10.0, 40.0), Align2::LEFT_TOP, "Enter loads, Esc cancels", mono(11.0), MUTED);
+}
+
+#[allow(dead_code)]
+fn _margin() -> Margin {
+    Margin::same(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bars() -> Vec<Candle> {
+        (0..10).map(|i| Candle { t: 1000 + i * 60, o: 1.0, h: 1.0, l: 1.0, c: 1.0, v: 1.0 }).collect()
+    }
+
+    #[test]
+    fn time_and_index_round_trip() {
+        let c = bars();
+        for t in [1000.0, 1030.0, 1540.0, 1600.0, 900.0] {
+            let i = idx_of_time(&c, Tf::M1, t);
+            assert!((time_of_idx(&c, Tf::M1, i) - t).abs() < 1e-3, "t={t}");
+        }
+        assert!((idx_of_time(&c, Tf::M1, 1030.0) - 0.5).abs() < 1e-6);
+        assert!((idx_of_time(&c, Tf::M1, 1600.0) - 10.0).abs() < 1e-6); // one bar after the last
+    }
+
+    #[test]
+    fn segment_distance() {
+        let (a, b) = (Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0));
+        assert!((dist_to_segment(Pos2::new(5.0, 3.0), a, b) - 3.0).abs() < 1e-6);
+        assert!((dist_to_segment(Pos2::new(13.0, 4.0), a, b) - 5.0).abs() < 1e-6);
+    }
+}

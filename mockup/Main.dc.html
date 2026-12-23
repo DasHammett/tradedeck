@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tradedeck market depth</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+@font-face{font-family:'Kibernetyk Mono';src:url(/_blob/5ba9d6a18f9cfa481c89dfa6755ef098) format('truetype');font-weight:400;font-style:normal;font-display:swap}
+body{margin:0}
+button{font-family:Inter,system-ui,sans-serif;cursor:pointer}
+button:focus-visible{outline:2px solid #6cb6ff;outline-offset:2px}
+</style>
+</helmet>
+<div style="width:1120px;height:920px;box-sizing:border-box;padding:20px;background:#0d1117;color:#e6edf3;font-family:Inter,system-ui,sans-serif;display:flex;flex-direction:column;gap:16px">
+
+  <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:24px">
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;align-items:center;gap:14px">
+        <span style="font-family:'Kibernetyk Mono',monospace;font-size:26px;letter-spacing:1px;padding:4px 12px;border:1.5px solid #6cb6ff;border-radius:6px;color:#6cb6ff">ABCD</span>
+        <span style="font-size:15px;color:#8b98a9">Abcd Therapeutics Inc · NASDAQ</span>
+      </div>
+      <div style="display:flex;gap:20px;font-family:'Kibernetyk Mono',monospace;font-size:13px;color:#8b98a9">
+        <span>O <b style="color:#e6edf3">5.28</b></span>
+        <span>H <b style="color:#e6edf3">5.84</b></span>
+        <span>L <b style="color:#e6edf3">5.12</b></span>
+        <span>VWAP <b style="color:#e6edf3">5.47</b></span>
+        <span>VOL <b style="color:#e6edf3">12.4M</b></span>
+      </div>
+    </div>
+    <div style="display:flex;align-items:baseline;gap:14px;font-family:'Kibernetyk Mono',monospace">
+      <span style="font-size:15px;color:#3fb97f">+0.42</span>
+      <span style="font-size:15px;color:#3fb97f">+7.95%</span>
+      <span style="font-size:44px;color:#3fb97f">5.70</span>
+    </div>
+  </div>
+
+  <div style="display:flex;align-items:center;gap:16px;padding:10px 16px;border-radius:10px;background:{{bannerBg}};border:1px solid {{bannerRing}};color:{{bannerFg}}">
+    <span style="font-size:12px;font-weight:700;letter-spacing:1.5px;padding:4px 10px;border-radius:999px;background:{{bannerRing}};color:#0d1117">LONG</span>
+    <span style="font-family:'Kibernetyk Mono',monospace;font-size:18px">{{posText}}</span>
+    <span style="font-family:'Kibernetyk Mono',monospace;font-size:13px;opacity:.85">Mark 5.70</span>
+    <span style="flex:1"></span>
+    <span style="font-family:'Kibernetyk Mono',monospace;font-size:26px;">{{pnlText}}</span>
+    <span style="font-family:'Kibernetyk Mono',monospace;font-size:14px">{{pctText}}</span>
+    <button type="button" style="margin-left:8px;min-height:44px;padding:0 18px;border-radius:8px;border:1px solid {{bannerRing}};background:transparent;color:{{bannerFg}};font-size:14px;font-weight:600">Flatten</button>
+  </div>
+
+  <div style="flex:1;display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:16px">
+
+    <div style="display:flex;flex-direction:column;gap:16px">
+
+      <div style="background:#151b23;border:1px solid #263041;border-radius:12px;padding:14px 18px;display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <span style="font-size:12px;letter-spacing:1.2px;color:#8b98a9;font-weight:600">IMBALANCE · TOP 5 PRICE LEVELS</span>
+          <span style="font-family:'Kibernetyk Mono',monospace;font-size:24px;color:{{imbColor}}">{{imbText}}</span>
+        </div>
+        <div style="position:relative;height:16px;border-radius:8px;background:#1b232d">
+          <div style="position:absolute;top:0;bottom:0;left:{{imbLeft}}%;width:{{imbWidth}}%;border-radius:8px;background:{{imbColor}}"></div>
+          <div style="position:absolute;top:-4px;bottom:-4px;left:50%;width:2px;background:#8b98a9"></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:#8b98a9">
+          <span>◀ ask-heavy · {{askTotal}}</span><span>{{bidTotal}} · bid-heavy ▶</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,1.4fr);gap:10px">
+          <sc-for list="{{deltas}}" as="d" hint-placeholder-count="3">
+            <div style="background:#0d1117;border:1px solid #263041;border-radius:8px;padding:8px 12px;display:flex;flex-direction:column;gap:2px">
+              <span style="font-size:12px;color:#8b98a9">Δ {{d.label}}</span>
+              <span style="font-family:'Kibernetyk Mono',monospace;font-size:18px;color:{{d.color}}">{{d.value}}</span>
+            </div>
+          </sc-for>
+          <div style="display:flex;align-items:center;gap:10px;font-size:13px;color:#e3b341;padding:0 6px">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#e3b341" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex:none"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg>
+            <span>{{hiddenText}}</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="flex:1;background:#151b23;border:1px solid #263041;border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;height:40px;padding:0 14px;border-radius:8px;background:#0d1117;border:1px solid #263041;font-family:'Kibernetyk Mono',monospace;font-size:14px">
+          <span style="color:#3fb97f">BID {{bestBid}}</span>
+          <span style="color:#8b98a9;font-size:12px">SPREAD {{spread}}</span>
+          <span style="color:#f0646e">{{bestAsk}} ASK</span>
+        </div>
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px">
+          <div style="display:grid;grid-template-columns:92px minmax(0,1fr) 64px;gap:8px;padding:0 10px;font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">
+            <span>EXCH</span><span style="text-align:right">SIZE</span><span style="text-align:right">PRICE</span>
+          </div>
+          <div style="display:grid;grid-template-columns:64px minmax(0,1fr) 92px;gap:8px;padding:0 10px;font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">
+            <span>PRICE</span><span style="text-align:right">SIZE</span><span style="text-align:right">EXCH</span>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start">
+          <div style="display:flex;flex-direction:column;gap:2px">
+            <sc-for list="{{bids}}" as="r" hint-placeholder-count="12">
+              <div style="display:grid;grid-template-columns:92px minmax(0,1fr) 64px;gap:8px;align-items:center;height:28px;padding:0 10px;border-radius:4px;background:{{r.bg}};font-family:'Kibernetyk Mono',monospace;font-size:13px">
+                <span>{{r.exch}}</span>
+                <span style="text-align:right">{{r.size}}</span>
+                <span style="text-align:right">{{r.price}}</span>
+              </div>
+            </sc-for>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:2px">
+            <sc-for list="{{asks}}" as="r" hint-placeholder-count="12">
+              <div style="display:grid;grid-template-columns:64px minmax(0,1fr) 92px;gap:8px;align-items:center;height:28px;padding:0 10px;border-radius:4px;background:{{r.bg}};outline:{{r.ring}};outline-offset:-2px;font-family:'Kibernetyk Mono',monospace;font-size:13px">
+                <span>{{r.price}}</span>
+                <span style="text-align:right">{{r.size}}</span>
+                <span style="display:flex;justify-content:flex-end;align-items:center;gap:6px">
+                  <sc-if value="{{r.hidden}}" hint-placeholder-val="{{false}}">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#e3b341" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Possible hidden seller"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg>
+                  </sc-if>
+                  <span>{{r.exch}}</span>
+                </span>
+              </div>
+            </sc-for>
+          </div>
+        </div>
+        <div style="margin-top:auto;font-size:12px;color:#8b98a9">Each price level has its own background · sizes in shares · exch = exchange or market-maker ID</div>
+      </div>
+    </div>
+
+    <div style="background:#151b23;border:1px solid #263041;border-radius:12px;padding:14px 0;display:flex;flex-direction:column">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:0 18px 8px;font-size:12px;color:#8b98a9">
+        <span style="letter-spacing:1.2px;font-weight:600">TIME &amp; SALES</span>
+        <span style="display:flex;gap:12px">
+          <span><span style="color:#3fb97f">●</span> at ask</span>
+          <span><span style="color:#f0646e">●</span> at bid</span>
+          <span><span style="color:#8b98a9">●</span> between</span>
+        </span>
+      </div>
+      <sc-for list="{{tape}}" as="t" hint-placeholder-count="20">
+        <div style="display:grid;grid-template-columns:84px 56px minmax(0,1fr) 40px;align-items:center;height:26px;padding:0 18px;background:{{t.bg}};font-family:'Kibernetyk Mono',monospace;font-size:13px;color:{{t.color}}">
+          <span style="color:#8b98a9">{{t.time}}</span>
+          <span>{{t.price}}</span>
+          <span style="font-size:{{t.fs}}">{{t.size}}</span>
+          <span style="font-size:11px;text-align:right">{{t.tag}}</span>
+        </div>
+      </sc-for>
+      <div style="flex:1"></div>
+      <div style="padding:8px 18px 0">
+        <button type="button" onClick="{{toggleLoss}}" style="min-height:44px;padding:0 16px;border-radius:8px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:13px">{{toggleLabel}}</button>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1120,"height":920}}'>
+class Component extends DCLogic {
+  constructor(...a) { super(...a); this.state = { losing: false }; }
+  renderVals() {
+    const fmt = (n) => n.toLocaleString('en-US');
+    const green = '#3fb97f', red = '#f0646e';
+    const palette = ['#1d4b57', '#3a3568', '#5b4a1d', '#2a4d3c', '#5a2f4a', '#2f4766'];
+
+    // [price, size, exchange] — best price first on each side
+    const bidRows = [[5.69,1200,'NSDQ'],[5.69,600,'IEX'],[5.69,400,'EDGX'],[5.68,231,'MEMX'],[5.68,900,'ARCA'],[5.67,1500,'BATS'],[5.67,300,'NYSE'],[5.66,800,'IEX'],[5.65,2000,'ARCA'],[5.65,500,'NSDQ'],[5.64,700,'EDGX'],[5.63,250,'BYX']];
+    const askRows = [[5.71,145,'IEX'],[5.71,100,'DRCTEDGE'],[5.71,400,'NSDQ'],[5.72,700,'NSDQ'],[5.72,300,'MEMX'],[5.73,2000,'ARCA'],[5.74,450,'EDGX'],[5.74,600,'BATS'],[5.75,200,'NYSE'],[5.76,900,'IEX'],[5.76,350,'ARCA'],[5.77,500,'MEMX']];
+
+    // one colour per distinct price level
+    // detector output (illustrative): a refilling seller on one venue at one price
+    const hid = { price: 5.71, exch: 'IEX', refills: 6, executed: 1280 };
+    const build = (rows, offset, flag) => {
+      const order = [];
+      rows.forEach(r => { if (!order.includes(r[0])) order.push(r[0]); });
+      return rows.map(r => {
+        const hit = !!flag && r[0] === flag.price && r[2] === flag.exch;
+        return {
+          price: r[0].toFixed(2), size: fmt(r[1]), exch: r[2],
+          bg: palette[(order.indexOf(r[0]) + offset) % palette.length],
+          hidden: hit, ring: hit ? '2px solid #e3b341' : 'none'
+        };
+      });
+    };
+    const levels = (rows) => {
+      const m = new Map();
+      rows.forEach(r => m.set(r[0], (m.get(r[0]) || 0) + r[1]));
+      return [...m.entries()];
+    };
+    const bl = levels(bidRows), al = levels(askRows);
+    const top = (l) => l.slice(0, 5).reduce((s, x) => s + x[1], 0);
+    const bt = top(bl), at = top(al);
+    const imb = (bt - at) / (bt + at);
+    const w = Math.min(Math.abs(imb) / 0.6, 1) * 50;
+    const imbColor = imb >= 0 ? green : red;
+
+    const dl = (label, v) => ({ label, value: (v >= 0 ? '+' : '−') + (Math.abs(v) >= 1000 ? (Math.abs(v) / 1000).toFixed(1) + 'K' : String(Math.abs(v))), color: v >= 0 ? green : red });
+    const deltas = [dl('10s', 850), dl('1m', 4200), dl('5m', -1300)];
+
+    const bid = bl[0][0], ask = al[0][0];
+    const raw = [['14:32:41',5.71,600],['14:32:41',5.71,2500],['14:32:39',5.70,300],['14:32:38',5.69,800],['14:32:36',5.71,1200],['14:32:35',5.69,1500],['14:32:33',5.70,500],['14:32:32',5.71,900],['14:32:30',5.69,200],['14:32:29',5.71,3600],['14:32:27',5.70,100],['14:32:26',5.68,400],['14:32:24',5.71,300],['14:32:23',5.69,2200],['14:32:21',5.71,1000],['14:32:20',5.70,200],['14:32:18',5.69,700],['14:32:16',5.71,400],['14:32:14',5.70,150],['14:32:12',5.71,500]];
+    const tape = raw.map(([time, p, s]) => {
+      const side = p >= ask ? 'buy' : (p <= bid ? 'sell' : 'mid');
+      const big = s >= 2000;
+      return {
+        time, price: p.toFixed(2), size: fmt(s),
+        color: side === 'buy' ? green : (side === 'sell' ? red : '#8b98a9'),
+        bg: big ? (side === 'buy' ? 'rgba(63,185,127,0.12)' : (side === 'sell' ? 'rgba(240,100,110,0.12)' : 'rgba(139,152,169,0.12)')) : 'transparent',
+        fs: big ? '15px' : '13px',
+        tag: side === 'buy' ? 'ASK' : (side === 'sell' ? 'BID' : 'MID')
+      };
+    });
+
+    const losing = this.state.losing;
+    const qty = 400, mark = 5.70, avg = losing ? 5.92 : 5.50;
+    const pnl = (mark - avg) * qty, pct = (mark - avg) / avg * 100;
+    const up = pnl >= 0, sgn = up ? '+' : '−';
+    const spreadAbs = ask - bid;
+    return {
+      bids: build(bidRows, 0, null), asks: build(askRows, 3, hid), deltas, tape,
+      hiddenText: 'Possible hidden seller · ' + hid.exch + ' @ ' + hid.price.toFixed(2) + ' · ' + hid.refills + ' refills, ' + fmt(hid.executed) + ' sh executed',
+      bestBid: bid.toFixed(2) + ' × ' + fmt(bl[0][1]),
+      bestAsk: ask.toFixed(2) + ' × ' + fmt(al[0][1]),
+      spread: spreadAbs.toFixed(2) + ' · ' + (spreadAbs / ((bid + ask) / 2) * 100).toFixed(2) + '%',
+      imbText: (imb >= 0 ? '+' : '−') + Math.abs(Math.round(imb * 100)) + '%',
+      imbColor, imbLeft: imb >= 0 ? 50 : 50 - w, imbWidth: w,
+      askTotal: fmt(at), bidTotal: fmt(bt),
+      posText: qty + ' sh @ ' + avg.toFixed(2),
+      pnlText: sgn + '$' + Math.abs(pnl).toFixed(2),
+      pctText: sgn + Math.abs(pct).toFixed(2) + '%',
+      bannerBg: up ? 'rgba(63,185,127,0.16)' : 'rgba(240,100,110,0.16)',
+      bannerRing: up ? '#3fb97f' : '#f0646e',
+      bannerFg: up ? '#7ee2b0' : '#ff9aa2',
+      toggleLabel: losing ? 'Preview: winning position' : 'Preview: losing position',
+      toggleLoss: () => this.setState({ losing: !this.state.losing })
+    };
+  }
+}
+</script>
+</body>
+</html>

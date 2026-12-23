@@ -1,0 +1,7 @@
+Kibernetyk Mono
+Copyright 2026 The Kibernetyk Mono Project Authors (https://github.com/PavloKilko/KibernetykMono)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+The full licence text is in the font project's repository (OFL.txt) and at
+https://openfontlicense.org. Copy that OFL.txt next to this file before
+redistributing the font with the app.

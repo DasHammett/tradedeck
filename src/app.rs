@@ -1,0 +1,1406 @@
+//! Window layout and the settings screen.
+
+use crate::broker::{self, BrokerEvent, BrokerHandle};
+use crate::config::{Config, DataKind, PRESETS};
+use crate::chart::{chart_card, panel_header, Annot, ChartCtl, ChartView, Pending, Tool};
+use crate::demo;
+use crate::layout::{drag_divider, Layout};
+use crate::market::{Market, Quote, TapeSide, Tf};
+use crate::model::Candle;
+use crate::theme::*;
+use eframe::egui;
+use egui::{Align2, FontId, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Screen {
+    Workspace,
+    Settings,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum BottomTab {
+    Orders,
+    Positions,
+    Log,
+}
+
+#[derive(Clone, PartialEq)]
+enum Conn {
+    Off,
+    Connecting,
+    On,
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Account {
+    id: String,
+    net_liq: Option<f64>,
+    buying_power: Option<f64>,
+    daily: Option<f64>,
+    unrealized: Option<f64>,
+    realized: Option<f64>,
+}
+
+pub struct App {
+    layout: Layout,
+    saved_layout: Layout,
+    layout_gen: u32, // bumped by "Reset layout" so the panels forget their remembered sizes
+    cfg: Config,      // saved settings
+    edit: Config,     // settings being edited
+    screen: Screen,
+    tab: BottomTab,
+    conn: Conn,
+    handle: Option<BrokerHandle>,
+    acct: Account,
+    known_accounts: Vec<String>,
+    server_time: String,
+    log: Vec<String>,
+    note: String, // feedback in the settings screen
+    // live market data
+    market: Market,
+    feed_id: u64,
+    symbol_input: String,
+    scanner: crate::scan::Scanner,
+    scan_view: Vec<crate::scan::Merged>,
+    scan_watched: Vec<String>,
+    /// Letters typed while the mouse is over a chart (a ticker being entered).
+    typing: String,
+    chart_hover: bool,
+    /// Which scans are included in the merged list (the chips above the scanner).
+    scan_on: [bool; 5],
+    views: [ChartView; 4],
+    view_keys: [(String, Tf); 4],
+    annots: std::collections::HashMap<String, Vec<Annot>>,
+    tool: Tool,
+    pending: Option<Pending>,
+    scan_info: Vec<crate::intel::RowInfo>,
+    enricher: Option<crate::enrich::Enricher>,
+    enrich_rx: Option<std::sync::mpsc::Receiver<crate::enrich::Event>>,
+    enrich_contact: Option<String>,
+    enrich_watched: Vec<String>,
+    intel: std::collections::HashMap<String, crate::intel::SymbolData>,
+    short: std::sync::Arc<std::collections::HashMap<String, crate::intel::ShortRec>>,
+    float_over: std::collections::HashMap<String, f64>,
+    // demo data, shown until a connection delivers real data
+    charts: Vec<(String, Vec<Candle>)>,
+    tape: Vec<(f64, u32)>,
+}
+
+fn annotations_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("tradedeck").join("annotations.json"))
+}
+
+impl App {
+    fn save_annotations(&self) {
+        if let Some(p) = annotations_path() {
+            let mut map = self.annots.clone();
+            map.retain(|_, v| !v.is_empty());
+            let _ = std::fs::write(p, serde_json::to_string(&map).unwrap_or_default());
+        }
+    }
+
+    /// Chart hotkeys: modifier combinations only, so they never clash with typing a ticker.
+    fn handle_chart_keys(&mut self, ctx: &egui::Context, symbol: &str) {
+        let (esc, ctrl_h, ctrl_t, ctrl_del) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::H),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::T),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Delete),
+            )
+        });
+        if esc && (self.tool != Tool::None || self.pending.is_some()) {
+            self.tool = Tool::None;
+            self.pending = None;
+        }
+        if ctrl_h {
+            self.tool = if self.tool == Tool::HLine { Tool::None } else { Tool::HLine };
+            self.pending = None;
+        }
+        if ctrl_t {
+            self.tool = if self.tool == Tool::Trend { Tool::None } else { Tool::Trend };
+            self.pending = None;
+        }
+        if ctrl_del {
+            if let Some(v) = self.annots.get_mut(symbol) {
+                v.clear();
+            }
+            self.save_annotations();
+        }
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install(&cc.egui_ctx);
+        let first_run = !Config::load_exists();
+        let cfg = Config::load();
+        let layout = Layout::load();
+        let mut app = Self {
+            saved_layout: layout.clone(),
+            layout,
+            layout_gen: 0,
+            symbol_input: cfg.symbol.clone(),
+            scanner: Default::default(),
+            scan_view: vec![],
+            scan_watched: vec![],
+            typing: String::new(),
+            chart_hover: false,
+            scan_on: [true; 5],
+            views: [ChartView::default(); 4],
+            view_keys: std::array::from_fn(|_| (String::new(), Tf::M1)),
+            annots: annotations_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+            tool: Tool::None,
+            pending: None,
+            scan_info: vec![],
+            enricher: None,
+            enrich_rx: None,
+            enrich_contact: None,
+            enrich_watched: vec![],
+            intel: Default::default(),
+            short: Default::default(),
+            float_over: dirs::config_dir().map(|d| d.join("tradedeck").join("float.csv")).and_then(|p| std::fs::read_to_string(p).ok()).map(|t| crate::intel::parse_float_csv(&t)).unwrap_or_default(),
+            edit: cfg.clone(),
+            cfg,
+            screen: if first_run { Screen::Settings } else { Screen::Workspace },
+            tab: BottomTab::Orders,
+            conn: Conn::Off,
+            handle: None,
+            acct: Account::default(),
+            known_accounts: vec![],
+            server_time: String::new(),
+            log: vec![],
+            note: String::new(),
+            market: Market::default(),
+            feed_id: 0,
+            charts: vec![
+                ("1m".into(), demo::candles(90, 11, 5.70, 0.05, 0.002)),
+                ("5m".into(), demo::candles(48, 23, 5.70, 0.09, 0.004)),
+                ("1D".into(), demo::candles(60, 7, 5.70, 0.35, 0.01)),
+                ("10s".into(), demo::candles(100, 31, 5.70, 0.02, 0.0008)),
+            ],
+            tape: demo::tape(),
+        };
+        if app.cfg.auto_connect && app.cfg.problem().is_none() {
+            app.connect(&cc.egui_ctx);
+        }
+        app
+    }
+
+    fn connect(&mut self, ctx: &egui::Context) {
+        self.disconnect();
+        self.acct = Account::default();
+        self.conn = Conn::Connecting;
+        let ctx = ctx.clone();
+        let wake = move || ctx.request_repaint();
+        self.handle = Some(if std::env::var_os("TRADEDECK_SIM").is_some() {
+            broker::simulate(self.cfg.clone(), wake)
+        } else {
+            broker::connect(self.cfg.clone(), wake)
+        });
+    }
+
+    fn disconnect(&mut self) {
+        self.handle = None; // dropping the handle stops the worker
+        if self.conn != Conn::Off {
+            self.conn = Conn::Off;
+        }
+    }
+
+    /// Rebuild the merged scanner list and tell the broker which symbols need live quotes.
+    fn refresh_scan(&mut self) {
+        self.scan_view = self.scanner.merged(&self.cfg.scan_weights);
+        let on = self.scan_on;
+        self.scan_view.retain(|m| m.scans.iter().any(|&k| on[k]));
+        self.scan_info = self
+            .scan_view
+            .iter()
+            .map(|m| crate::intel::row_info(m, self.intel.get(&m.symbol), self.short.get(&crate::enrich::norm_symbol(&m.symbol)), self.float_over.get(&crate::enrich::norm_symbol(&m.symbol)).copied(), &self.cfg.sqz))
+            .collect();
+        let mut top: Vec<String> = self.scan_view.iter().take(WATCH_TOP).map(|m| m.symbol.clone()).collect();
+        top.sort();
+        if top != self.scan_watched {
+            self.scan_watched = top.clone();
+            if let Some(h) = &self.handle {
+                let _ = h.commands.send(crate::broker::Command::WatchScan(top));
+            }
+        }
+        // SEC data for the whole visible list, in ranking order
+        let wanted: Vec<String> = self.scan_view.iter().take(ENRICH_TOP).map(|m| m.symbol.clone()).collect();
+        if wanted != self.enrich_watched {
+            self.enrich_watched = wanted.clone();
+            if let Some(e) = &self.enricher {
+                e.want(wanted);
+            }
+        }
+    }
+
+    /// (Re)start the SEC / FINRA download thread when enabled or when the contact address changed.
+    fn manage_enrich(&mut self, ctx: &egui::Context) {
+        let sim = std::env::var("TRADEDECK_SIM").is_ok();
+        if sim && self.intel.is_empty() {
+            // Made-up SEC / FINRA data so the columns can be seen without network access.
+            let mut short = std::collections::HashMap::new();
+            for (i, (sym, _, _, tag)) in crate::demo::SCAN.iter().enumerate() {
+                let shares = 4.0e6 + (i as f64 * 7.3e6) % 90.0e6;
+                let tags = if tag.is_empty() { vec![] } else {
+                    let tone = if matches!(*tag, "OFFER" | "RSPLIT") { crate::intel::Tone::Bad } else { crate::intel::Tone::Info };
+                    vec![crate::intel::Tag { text: tag.to_string(), tone, age_days: 0 }]
+                };
+                self.intel.insert(sym.to_string(), crate::intel::SymbolData { shares_out: Some(shares), tags });
+                if i % 3 != 2 {
+                    short.insert(sym.to_string(), crate::intel::ShortRec { short_shares: shares * (0.05 + (i as f64 * 0.037) % 0.35), days_to_cover: 2.0, date: "2026-12-15".into() });
+                }
+            }
+            self.short = std::sync::Arc::new(short);
+            self.refresh_scan();
+        }
+        let want = if self.cfg.enrich && !sim { Some(self.cfg.sec_contact.clone()) } else { None };
+        if want == self.enrich_contact && (self.enricher.is_some() || want.is_none()) {
+            return;
+        }
+        self.enricher = None;
+        self.enrich_rx = None;
+        self.enrich_contact = want.clone();
+        self.enrich_watched.clear();
+        if let Some(contact) = want {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = ctx.clone();
+            self.enricher = Some(crate::enrich::Enricher::start(contact, tx, move || c.request_repaint()));
+            self.enrich_rx = Some(rx);
+            self.refresh_scan();
+        }
+    }
+
+    fn pump_enrich(&mut self) {
+        let Some(rx) = &self.enrich_rx else { return };
+        let events: Vec<crate::enrich::Event> = rx.try_iter().collect();
+        if events.is_empty() {
+            return;
+        }
+        for e in events {
+            match e {
+                crate::enrich::Event::Symbol(sym, data) => {
+                    self.intel.insert(sym, data);
+                }
+                crate::enrich::Event::Short(map) => self.short = map,
+                crate::enrich::Event::Status(m) => self.log(&m),
+            }
+        }
+        self.refresh_scan();
+    }
+
+    fn select_symbol(&mut self, sym: String) {
+        self.symbol_input = sym.clone();
+        self.cfg.symbol = sym.clone();
+        if let Some(h) = &self.handle {
+            let _ = h.commands.send(crate::broker::Command::SetSymbol(sym));
+        }
+    }
+
+    /// Tell the broker which timeframes the charts show (only those are downloaded).
+    fn send_tfs(&self) {
+        let mut tfs: Vec<Tf> = vec![];
+        for t in self.layout.chart_tfs {
+            if !tfs.contains(&t) {
+                tfs.push(t);
+            }
+        }
+        if let Some(h) = &self.handle {
+            let _ = h.commands.send(crate::broker::Command::SetTfs(tfs));
+        }
+    }
+
+    /// Focus follows mouse: while the pointer is over a chart, typed letters build a ticker.
+    fn handle_typing(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Workspace || self.conn != Conn::On || !self.chart_hover {
+            self.typing.clear();
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for e in events {
+            match e {
+                egui::Event::Text(t) if !ctx.input(|i| i.modifiers.alt) => {
+                    for ch in t.chars() {
+                        if (ch.is_ascii_alphanumeric() || ch == '.' || ch == '-') && self.typing.len() < 10 {
+                            self.typing.push(ch.to_ascii_uppercase());
+                        }
+                    }
+                }
+                egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => {
+                    self.typing.pop();
+                }
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => self.typing.clear(),
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } => {
+                    let sym = std::mem::take(&mut self.typing);
+                    if !sym.is_empty() {
+                        self.select_symbol(sym);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn pump(&mut self) {
+        let mut events = vec![];
+        if let Some(h) = &self.handle {
+            while let Ok(e) = h.events.try_recv() {
+                events.push(e);
+            }
+        }
+        for e in events {
+            match e {
+                BrokerEvent::Connecting => self.conn = Conn::Connecting,
+                BrokerEvent::Connected { accounts, account, server_time } => {
+                    self.conn = Conn::On;
+                    self.market = Market::default();
+                    self.scanner = Default::default();
+                    self.scan_view.clear();
+                    self.scan_watched.clear();
+                    self.send_tfs();
+                    self.acct.id = account;
+                    self.known_accounts = accounts;
+                    self.server_time = server_time;
+                    self.log("Connected.");
+                }
+                BrokerEvent::Failed(m) => {
+                    self.log(&m);
+                    self.conn = Conn::Failed(m);
+                    self.handle = None;
+                }
+                BrokerEvent::Disconnected(m) => {
+                    self.log(&m);
+                    self.conn = Conn::Off;
+                    self.handle = None;
+                }
+                BrokerEvent::NetLiquidation(v) => self.acct.net_liq = Some(v),
+                BrokerEvent::BuyingPower(v) => self.acct.buying_power = Some(v),
+                BrokerEvent::Pnl { daily, unrealized, realized } => {
+                    self.acct.daily = daily.or(self.acct.daily);
+                    self.acct.unrealized = unrealized.or(self.acct.unrealized);
+                    self.acct.realized = realized.or(self.acct.realized);
+                }
+                BrokerEvent::Log(m) => self.log(&m),
+                BrokerEvent::FeedStarted { id, symbol } => {
+                    self.feed_id = id;
+                    self.market.reset(&symbol);
+                    self.symbol_input = symbol;
+                }
+                BrokerEvent::Bars { id, tf, bars } if id == self.feed_id => self.market.set_bars(tf, bars),
+                BrokerEvent::Trade { id, ts, price, size } if id == self.feed_id => self.market.on_trade(ts, price, size),
+                BrokerEvent::Quote { id, quote } if id == self.feed_id => self.market.on_quote(quote),
+                BrokerEvent::Depth { id, book } if id == self.feed_id => self.market.set_book(book),
+                BrokerEvent::ExchQuote { id, exch, quote } if id == self.feed_id => {
+                    self.market.exch_quotes.insert(exch, quote);
+                }
+                BrokerEvent::Scan { kind, rows } => {
+                    self.scanner.set_scan(kind, rows);
+                    self.refresh_scan();
+                }
+                BrokerEvent::ScanQuote { symbol, quote } => {
+                    self.scanner.set_quote(&symbol, quote);
+                    self.refresh_scan();
+                }
+                BrokerEvent::ExchQuote { .. } | BrokerEvent::Bars { .. } | BrokerEvent::Trade { .. } | BrokerEvent::Quote { .. } | BrokerEvent::Depth { .. } => {}
+            }
+        }
+    }
+
+    fn depth_view(&self) -> DepthView {
+        let m = &self.market;
+        let tops: Vec<(String, f64, f64, f64, f64)> =
+            m.exch_quotes.iter().map(|(e, q)| (e.clone(), q.bid, q.bid_size, q.ask, q.ask_size)).collect();
+        let merged = m.book.with_top_quotes(&tops);
+        let book = merged;
+        let top_only: Vec<String> = m.exch_quotes.iter().filter(|(e, q)| (q.bid > 0.0 || q.ask > 0.0) && !m.depth_exchanges.contains(e)).map(|(e, _)| e.clone()).collect();
+        let row = |l: &crate::book::Level| Row { price: l.price, size: l.size, exch: l.exch.clone() };
+        DepthView {
+            bids: book.bids.iter().take(11).map(row).collect(),
+            asks: book.asks.iter().take(11).map(row).collect(),
+            quote: m.quote,
+            imbalance: m.book.imbalance(5),
+            deltas: [("10s", m.delta(10)), ("1m", m.delta(60)), ("5m", m.delta(300))],
+            exchanges: m.depth_exchanges.clone(),
+            top_only,
+            position: None,
+        }
+    }
+
+    /// Writes the layout to disk once a change has settled (mouse button released).
+    fn persist_layout(&mut self, ctx: &egui::Context) {
+        let changed = |a: f32, b: f32| (a - b).abs() > 0.5;
+        let l = &self.layout;
+        let s = &self.saved_layout;
+        let differs = changed(l.scanner_w, s.scanner_w)
+            || changed(l.bottom_h, s.bottom_h)
+            || (l.top_frac - s.top_frac).abs() > 0.002
+            || l.top_cols.iter().zip(s.top_cols).any(|(a, b)| (a - b).abs() > 0.1)
+            || l.mid_cols.iter().zip(s.mid_cols).any(|(a, b)| (a - b).abs() > 0.1)
+            || l.scan_cols.iter().zip(s.scan_cols).any(|(a, b)| (a - b).abs() > 0.5)
+            || l.chart_tfs != s.chart_tfs;
+        if differs && !ctx.input(|i| i.pointer.any_down()) {
+            self.layout.save();
+            self.saved_layout = self.layout.clone();
+        }
+    }
+
+    fn log(&mut self, m: &str) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.log.push(format!("{}  {m}", crate::timefmt::et_hms(now)));
+        if self.log.len() > 500 {
+            self.log.remove(0);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let ctx = &ctx;
+        self.manage_enrich(ctx);
+        self.pump();
+        self.pump_enrich();
+        self.handle_typing(ctx);
+        let sym = if self.conn == Conn::On { self.market.symbol.clone() } else { "ABCD".to_string() };
+        self.handle_chart_keys(ctx, &sym);
+        self.persist_layout(ctx);
+        egui::Panel::top("banner")
+            .exact_size(64.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(CARD).inner_margin(Margin::symmetric(14, 8)))
+            .show_inside(root, |ui| self.banner(ui, ctx));
+
+        match self.screen {
+            Screen::Settings => {
+                egui::CentralPanel::default().show_inside(root, |ui| self.settings(ui, ctx));
+            }
+            Screen::Workspace => {
+                let panel_gen = self.layout_gen;
+                let scan_id = egui::Id::new(("scanner", panel_gen));
+                let mut clicked_symbol: Option<String> = None;
+                let (mut open_filters, mut toggled) = (false, false);
+                egui::Panel::left(scan_id)
+                    .resizable(true)
+                    .show_separator_line(false)
+                    .default_size(self.layout.scanner_w)
+                    .size_range(220.0..=1000.0)
+                    .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6)))
+                    .show_inside(root, |ui| card(ui, |ui| {
+                        let counts = self.scanner.counts();
+                        let o = scanner(ui, &self.scan_view, &self.scan_info, ScanCtx { connected: self.conn == Conn::On, received: self.scanner.received, current: &self.market.symbol, counts, on: &mut self.scan_on, cols: &mut self.layout.scan_cols });
+                        clicked_symbol = o.clicked;
+                        open_filters = o.filters;
+                        toggled = o.toggled;
+                    }));
+                let bh = self.layout.bottom_h.clamp(70.0, 600.0);
+                egui::Panel::bottom("tabs")
+                    .exact_size(bh)
+                    .show_separator_line(false)
+                    .frame(card_frame().outer_margin(Margin { left: 0, right: 6, top: 0, bottom: 6 }))
+                    .show_inside(root, |ui| self.bottom_tabs(ui));
+                // Drag handle sitting on the top edge of the Orders / Positions panel.
+                egui::Panel::bottom("tabs_grip")
+                    .exact_size(8.0)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new().fill(BG).outer_margin(Margin { left: 0, right: 6, top: 0, bottom: 0 }))
+                    .show_inside(root, |ui| {
+                        let rect = ui.max_rect();
+                        let resp = ui.interact(rect, egui::Id::new("tabs_grip_drag"), egui::Sense::drag());
+                        if resp.dragged() {
+                            self.layout.bottom_h = (bh - resp.drag_delta().y).clamp(70.0, 600.0);
+                        }
+                        grip(ui, rect, &resp, false);
+                    });
+                if toggled {
+                    self.refresh_scan();
+                }
+                if open_filters {
+                    self.screen = Screen::Settings;
+                }
+                if let Some(sym) = clicked_symbol {
+                    self.select_symbol(sym);
+                }
+                if let Some(st) = egui::containers::panel::PanelState::load(ctx, root.scope_id().with(scan_id)) {
+                    self.layout.scanner_w = st.size().x;
+                }
+                let (picked, hover, annots_changed) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
+                    let h = ui.available_height();
+                    let gap = 12.0;
+                    let top_h = (h * self.layout.top_frac).clamp(100.0, (h - gap - 160.0).max(100.0)).round();
+                    let mid_h = (h - top_h - gap).max(100.0);
+                    let live = self.conn == Conn::On;
+                    let note = if !live {
+                        "demo".to_string()
+                    } else if self.market.has_data() {
+                        String::new()
+                    } else {
+                        "waiting".to_string()
+                    };
+                    let symbol = if live { self.market.symbol.clone() } else { "ABCD".to_string() };
+                    let tfs = self.layout.chart_tfs;
+                    // A chart starts from its default view again when its symbol or timeframe changes.
+                    for slot in 0..4 {
+                        let key = (symbol.clone(), tfs[slot]);
+                        if self.view_keys[slot] != key {
+                            self.view_keys[slot] = key;
+                            self.views[slot] = ChartView::default();
+                        }
+                    }
+                    let market = &self.market;
+                    let demo_charts = &self.charts;
+                    let charts: Vec<&[Candle]> = (0..4).map(|slot| if live { market.candles(tfs[slot]) } else { &demo_charts[slot].1[..] }).collect();
+                    let typing = self.typing.clone();
+                    let mut picked: [Option<Tf>; 4] = [None; 4];
+                    let mut hover = false;
+                    let mut annots_changed = false;
+                    let depth_data = if live { Some(self.depth_view()) } else { None };
+                    let tape_data: Option<Vec<(f64, f64, TapeSide)>> =
+                        if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None };
+                    let mut ctl_annots = self.annots.entry(symbol.clone()).or_default();
+                    // Row 1: 1m 48% | 5m 26% | 1D 26%
+                    row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
+                        let mut ctl = ChartCtl { views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
+                        let o = chart_card(ui, i, tfs[i], &symbol, charts[i], &note, &typing, &mut ctl);
+                        picked[i] = o.picked;
+                        hover |= o.hovered;
+                        annots_changed |= o.annots_changed;
+                    });
+                    // Drag the strip between the two rows to change their heights.
+                    let (strip, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), gap), Sense::drag());
+                    grip(ui, strip, &resp, false);
+                    if resp.dragged() && h > 0.0 {
+                        self.layout.top_frac = ((top_h + resp.drag_delta().y) / h).clamp(0.1, 0.9);
+                    }
+                    // Row 2: 10s 48% | depth 38% | T&S 14%
+                    row(ui, "mid", mid_h, &mut self.layout.mid_cols, |ui, i| match i {
+                        0 => {
+                            let mut ctl = ChartCtl { views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
+                            let o = chart_card(ui, 3, tfs[3], &symbol, charts[3], &note, &typing, &mut ctl);
+                            picked[3] = o.picked;
+                            hover |= o.hovered;
+                            annots_changed |= o.annots_changed;
+                        }
+                        1 => depth(ui, depth_data.as_ref(), &symbol),
+                        _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
+                    });
+                    (picked, hover, annots_changed)
+                }).inner;
+                self.chart_hover = hover;
+                if annots_changed {
+                    self.save_annotations();
+                }
+                for (slot, p) in picked.iter().enumerate() {
+                    if let Some(t) = p {
+                        if *t != self.layout.chart_tfs[slot] {
+                            self.layout.chart_tfs[slot] = *t;
+                            self.send_tfs();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(10))
+}
+
+fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let h = ui.available_height();
+    let w = ui.available_width();
+    card_frame().show(ui, |ui| {
+        ui.set_min_size(Vec2::new(w - 22.0, h - 22.0));
+        ui.set_max_size(Vec2::new(w - 22.0, h - 22.0));
+        add(ui)
+    });
+}
+
+/// Draws a thin grab handle in `rect` and sets the resize cursor while hovered.
+fn grip(ui: &Ui, rect: Rect, resp: &egui::Response, vertical_bar: bool) {
+    let active = resp.hovered() || resp.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(if vertical_bar { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+    }
+    // No visible handle: the cursor changes on hover, and a thin line shows only while dragging.
+    if resp.dragged() {
+        let c = rect.center();
+        let r = if vertical_bar { Rect::from_center_size(c, Vec2::new(2.0, rect.height())) } else { Rect::from_center_size(c, Vec2::new(rect.width(), 2.0)) };
+        ui.painter().rect_filled(r, CornerRadius::same(1), BLUE.gamma_multiply(0.6));
+    }
+}
+
+/// Lay out `fractions` (relative widths) as resizable columns of the given height.
+/// The 12-point gaps between columns are drag handles.
+fn row(ui: &mut Ui, id: &str, height: f32, fractions: &mut [f32; 3], mut add: impl FnMut(&mut Ui, usize)) {
+    let gap = 12.0;
+    let n = fractions.len();
+    let total_w = (ui.available_width() - gap * (n as f32 - 1.0)).max(1.0);
+    let sum: f32 = fractions.iter().sum();
+    let origin = ui.cursor().min;
+    let min_frac = 140.0 / total_w * sum; // no column narrower than ~140 points
+    let mut x = origin.x;
+    let mut delta: Option<(usize, f32)> = None;
+    for i in 0..n {
+        let w = (total_w * fractions[i] / sum).floor();
+        let rect = Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(w, height));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        card(&mut child, |ui| add(ui, i));
+        x += w;
+        if i + 1 < n {
+            let handle = Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(gap, height));
+            let resp = ui.interact(handle, egui::Id::new(("split", id, i)), Sense::drag());
+            grip(ui, handle, &resp, true);
+            if resp.dragged() {
+                delta = Some((i, resp.drag_delta().x / total_w * sum));
+            }
+            x += gap;
+        }
+    }
+    if let Some((i, d)) = delta {
+        drag_divider(fractions, i, d, min_frac);
+    }
+    ui.allocate_space(Vec2::new(ui.available_width(), height));
+}
+
+fn money(v: Option<f64>) -> (String, Color32) {
+    match v {
+        None => ("-".into(), MUTED),
+        Some(v) => {
+            let s = format!("{}${:.2}", if v < 0.0 { "-" } else { "" }, v.abs());
+            (s, if v < 0.0 { RED } else if v > 0.0 { GREEN } else { TEXT })
+        }
+    }
+}
+
+fn kv(ui: &mut Ui, label: &str, value: &str, color: Color32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(label).size(11.0).color(MUTED));
+        ui.label(RichText::new(value).font(mono(15.0)).color(color));
+    });
+}
+
+impl App {
+    fn banner(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 26.0;
+            ui.label(RichText::new("Tradedeck").strong().size(15.0));
+            let (dot, text) = match &self.conn {
+                Conn::Off => (MUTED, "Not connected".to_string()),
+                Conn::Connecting => (AMBER, "Connecting...".to_string()),
+                Conn::On => (GREEN, format!("TWS connected ({})", self.cfg.address())),
+                Conn::Failed(_) => (RED, "Connection failed (hover for details, or open Settings)".to_string()),
+            };
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            ui.painter().circle_filled(r.center(), 4.5, dot);
+            let status = ui.label(RichText::new(text).size(12.0).color(MUTED));
+            if let Conn::Failed(m) = &self.conn {
+                status.on_hover_text(m.as_str());
+            }
+            if self.cfg.is_paper_port() {
+                ui.label(RichText::new(" PAPER ").size(11.0).strong().color(BG).background_color(BLUE));
+            } else {
+                ui.label(RichText::new(" LIVE PORT ").size(11.0).strong().color(BG).background_color(RED));
+            }
+            if !self.acct.id.is_empty() {
+                kv(ui, "ACCOUNT", &self.acct.id, TEXT);
+            }
+            let net_liq = self.acct.net_liq.map(|v| format!("${v:.2}")).unwrap_or("-".into());
+            kv(ui, "BALANCE", &net_liq, TEXT);
+            let day = self.acct.daily;
+            let (s, c) = money(day);
+            kv(ui, "NET P&L", &s, c);
+            let (s, c) = money(self.acct.realized);
+            kv(ui, "REALIZED", &s, c);
+            let (s, c) = money(self.acct.unrealized);
+            kv(ui, "UNREALIZED", &s, c);
+            kv(ui, "COMMISSIONS", "-", MUTED);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Settings").clicked() {
+                    self.edit = self.cfg.clone();
+                    self.screen = if self.screen == Screen::Settings { Screen::Workspace } else { Screen::Settings };
+                }
+                match self.conn {
+                    Conn::On | Conn::Connecting => {
+                        if ui.button("Disconnect").clicked() {
+                            self.disconnect();
+                        }
+                    }
+                    _ => {
+                        let ok = self.cfg.problem().is_none();
+                        if ui.add_enabled(ok, egui::Button::new("Connect")).clicked() {
+                            self.connect(ctx);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(560.0);
+            ui.add_space(20.0);
+            card_frame().show(ui, |ui| {
+                ui.set_width(540.0);
+                ui.label(RichText::new("TWS connection").size(18.0).strong());
+                ui.label(RichText::new("TWS or IB Gateway must be running, with Edit > Global Configuration > API > Settings > \"Enable ActiveX and Socket Clients\" ticked.").size(12.0).color(MUTED));
+                ui.add_space(10.0);
+                egui::Grid::new("cfg").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                    ui.label("Preset");
+                    ui.horizontal(|ui| {
+                        for (label, port, _) in PRESETS {
+                            if ui.selectable_label(self.edit.port == *port, *label).clicked() {
+                                self.edit.port = *port;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Host");
+                    ui.text_edit_singleline(&mut self.edit.host);
+                    ui.end_row();
+                    ui.label("Port");
+                    ui.add(egui::DragValue::new(&mut self.edit.port).range(1..=65535));
+                    ui.end_row();
+                    ui.label("Client ID");
+                    ui.add(egui::DragValue::new(&mut self.edit.client_id).range(0..=999));
+                    ui.end_row();
+                    ui.label("Account");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.edit.account).hint_text("first account TWS reports"));
+                        if !self.known_accounts.is_empty() {
+                            egui::ComboBox::from_id_salt("acct").selected_text("pick").show_ui(ui, |ui| {
+                                for a in self.known_accounts.clone() {
+                                    ui.selectable_value(&mut self.edit.account, a.clone(), a);
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Symbol");
+                    ui.text_edit_singleline(&mut self.edit.symbol);
+                    ui.end_row();
+                    ui.label("Market data");
+                    egui::ComboBox::from_id_salt("kind").selected_text(self.edit.data_kind.label()).show_ui(ui, |ui| {
+                        for k in DataKind::ALL {
+                            ui.selectable_value(&mut self.edit.data_kind, k, k.label());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.edit.extended_hours, "Include pre-market and after-hours in history");
+                    ui.end_row();
+                    ui.label("Scanner price");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_min_price).range(0.0..=1000.0).speed(0.1).prefix("$"));
+                        ui.label("to");
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_max_price).range(0.0..=10000.0).speed(0.5).prefix("$"));
+                        ui.label("rows per scan");
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_rows).range(5..=50));
+                    });
+                    ui.end_row();
+                    ui.label("Score weights");
+                    ui.horizontal(|ui| {
+                        for (k, kind) in crate::scan::KINDS.iter().enumerate() {
+                            ui.label(RichText::new(kind.tag).size(11.0).color(MUTED));
+                            ui.add(egui::DragValue::new(&mut self.edit.scan_weights[k]).range(0.0..=5.0).speed(0.05));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Scanner data");
+                    ui.checkbox(&mut self.edit.enrich, "Add FLOAT, MCAP, SQZ and INTEL from SEC and FINRA");
+                    ui.end_row();
+                    ui.label("SEC contact e-mail");
+                    ui.add(egui::TextEdit::singleline(&mut self.edit.sec_contact).hint_text("you@example.com (sent to the SEC, required by them)").desired_width(320.0));
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.edit.paper_only, "Paper only (refuse ports other than 7497 / 4002)");
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.edit.auto_connect, "Connect when the app starts");
+                    ui.end_row();
+                });
+                if let Some(p) = self.edit.problem() {
+                    ui.add_space(6.0);
+                    ui.colored_label(RED, p);
+                }
+                if let Conn::Failed(m) = &self.conn {
+                    ui.add_space(6.0);
+                    ui.colored_label(RED, m);
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let ok = self.edit.problem().is_none();
+                    if ui.add_enabled(ok, egui::Button::new("Save and connect")).clicked() {
+                        self.cfg = self.edit.clone();
+                        self.note = match self.cfg.save() {
+                            Ok(p) => format!("Saved to {}", p.display()),
+                            Err(e) => format!("Could not save: {e}"),
+                        };
+                        self.connect(ctx);
+                        self.screen = Screen::Workspace;
+                    }
+                    if ui.add_enabled(ok, egui::Button::new("Save")).clicked() {
+                        self.cfg = self.edit.clone();
+                        self.note = match self.cfg.save() {
+                            Ok(p) => format!("Saved to {}", p.display()),
+                            Err(e) => format!("Could not save: {e}"),
+                        };
+                    }
+                    if ui.button("Reset panel sizes").clicked() {
+                        self.layout = Layout::default();
+                        self.layout_gen += 1;
+                    }
+                    if ui.button("Back").clicked() {
+                        self.screen = Screen::Workspace;
+                    }
+                });
+                if !self.note.is_empty() {
+                    ui.label(RichText::new(&self.note).size(12.0).color(MUTED));
+                }
+                if !self.log.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Connection log").size(12.0).color(MUTED));
+                    egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
+                        for l in &self.log {
+                            ui.label(RichText::new(l).font(mono(12.0)).color(MUTED));
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    fn bottom_tabs(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, BottomTab::Orders, "Orders");
+            ui.selectable_value(&mut self.tab, BottomTab::Positions, "Open positions");
+            ui.selectable_value(&mut self.tab, BottomTab::Log, "Log");
+            if self.tab != BottomTab::Log {
+                ui.label(RichText::new("no order or position data yet").size(11.0).color(MUTED));
+            } else {
+                ui.label(RichText::new(format!("{} messages", self.log.len())).size(11.0).color(MUTED));
+            }
+        });
+        ui.separator();
+        let cols: &[&str] = match self.tab {
+            BottomTab::Orders => &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "STATUS"],
+            BottomTab::Positions => &["SYMBOL", "SIDE", "QTY", "AVG", "LAST", "STOP", "TARGET", "P&L"],
+            BottomTab::Log => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                    if self.log.is_empty() {
+                        ui.label(RichText::new("Nothing logged yet.").font(mono(14.0)).color(MUTED));
+                    }
+                    for l in &self.log {
+                        let bad = ["fail", "error", "could not", "refused", "not "].iter().any(|k| l.to_lowercase().contains(k));
+                        ui.add(egui::Label::new(RichText::new(l).font(mono(14.0)).color(if bad { AMBER } else { TEXT })).wrap());
+                    }
+                });
+                return;
+            }
+        };
+        ui.horizontal(|ui| {
+            for c in cols {
+                ui.add_sized([90.0, 16.0], egui::Label::new(RichText::new(*c).size(11.0).color(MUTED)));
+            }
+        });
+    }
+}
+
+fn title(ui: &mut Ui, text: &str, note: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).strong().size(13.0));
+        ui.label(RichText::new(note).size(11.0).color(MUTED));
+    });
+}
+
+fn compact(v: f64) -> String {
+    if v >= 1e9 {
+        format!("{:.1}B", v / 1e9)
+    } else if v >= 1e6 {
+        format!("{:.1}M", v / 1e6)
+    } else if v >= 1e3 {
+        format!("{:.0}K", v / 1e3)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+/// Symbols of the merged scanner list that get live quotes (the rest show scan data only).
+const WATCH_TOP: usize = 15;
+/// Symbols of the scanner list that get SEC data (INTEL, FLOAT, MCAP).
+const ENRICH_TOP: usize = 40;
+
+struct ScanCtx<'a> {
+    connected: bool,
+    received: bool,
+    current: &'a str,
+    counts: [usize; 5],
+    on: &'a mut [bool; 5],
+    cols: &'a mut [f32; 8],
+}
+
+#[derive(Default)]
+struct ScanOut {
+    clicked: Option<String>,
+    filters: bool,
+    toggled: bool,
+    cols_changed: bool,
+}
+
+fn pill(ui: &mut Ui, text: &str, col: Color32) {
+    egui::Frame::new().fill(col.gamma_multiply(0.18)).corner_radius(CornerRadius::same(4)).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+        ui.label(RichText::new(text).font(mono(12.0)).color(col));
+    });
+}
+
+/// The scanner column: header, scan chips, merged table. Clicking a row loads that symbol.
+fn scanner(ui: &mut Ui, rows: &[crate::scan::Merged], infos: &[crate::intel::RowInfo], cx: ScanCtx) -> ScanOut {
+    let mut out = ScanOut::default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("SCANNER · {} STOCKS", rows.len())).font(mono(13.0)).color(MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Filters").clicked() {
+                out.filters = true;
+            }
+            if cx.connected {
+                ui.label(RichText::new(crate::timefmt::et_hms(now)).font(mono(13.0)).color(MUTED));
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    // One chip per scan: the dot shows whether it returned anything; click to include / exclude it.
+    let names = ["% gainers", "3-min volume", "hot by volume", "high gap", "halted"];
+    ui.horizontal_wrapped(|ui| {
+        for k in 0..5 {
+            let dot = if !cx.connected || cx.counts[k] == 0 { MUTED } else if k == 4 { AMBER } else { GREEN };
+            let on = cx.on[k];
+            let galley_w = 24.0 + ui.painter().layout_no_wrap(names[k].to_string(), mono(12.0), TEXT).size().x + 10.0;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(galley_w, 24.0), Sense::click());
+            let bg = if resp.hovered() { CARD.gamma_multiply(1.6) } else { BG };
+            ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+            ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, if on { BORDER } else { GRID }), StrokeKind::Inside);
+            ui.painter().circle_filled(Pos2::new(rect.min.x + 12.0, rect.center().y), 3.0, if on { dot } else { MUTED.gamma_multiply(0.4) });
+            ui.painter().text(Pos2::new(rect.min.x + 22.0, rect.center().y), Align2::LEFT_CENTER, names[k], mono(12.0), if on { TEXT } else { MUTED.gamma_multiply(0.6) });
+            if resp.clicked() {
+                cx.on[k] = !cx.on[k];
+                out.toggled = true;
+            }
+        }
+    });
+    ui.add_space(6.0);
+    if rows.is_empty() {
+        let msg = if !cx.connected {
+            "Connect to TWS to run the scans."
+        } else if cx.received {
+            "No stocks match the selected scans (try widening the price range under Filters)."
+        } else {
+            "Waiting for the first scan results. Outside pre-market and regular hours they can be empty."
+        };
+        ui.label(RichText::new(msg).size(12.0).color(MUTED));
+        return out;
+    }
+    let (font, head) = (mono(15.0), 11.0);
+    let gap = 6.0;
+    // Header: column titles with a drag handle on each right edge.
+    let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
+    let mut x = hrect.min.x;
+    for (c, h) in ["#", "SYM", "PRICE", "CHG%", "RVOL", "SQZ", "INTEL", "FLOAT"].iter().enumerate() {
+        ui.painter().text(Pos2::new(x, hrect.center().y), Align2::LEFT_CENTER, *h, mono(head + 1.0), MUTED);
+        let edge = x + cx.cols[c] + gap / 2.0;
+        let grab = Rect::from_center_size(Pos2::new(edge, hrect.center().y), Vec2::new(10.0, hrect.height()));
+        let r = ui.interact(grab, ui.id().with(("scancol", c)), Sense::drag());
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+            ui.painter().line_segment([Pos2::new(edge, hrect.min.y + 3.0), Pos2::new(edge, hrect.max.y - 3.0)], Stroke::new(1.5, BLUE));
+        }
+        if r.dragged() {
+            cx.cols[c] = (cx.cols[c] + r.drag_delta().x).clamp(22.0, 400.0);
+            out.cols_changed = true;
+        }
+        x += cx.cols[c] + gap;
+    }
+    let widths: [f32; 8] = *cx.cols;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for (i, m) in rows.iter().enumerate() {
+            let info = infos.get(i).cloned().unwrap_or_default();
+            let selected = m.symbol == cx.current;
+            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+            if selected {
+                ui.painter().rect_filled(row_rect, 0.0, BLUE.gamma_multiply(0.10));
+            }
+            ui.painter().line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0, GRID));
+            let q = &m.quote;
+            let tip = format!(
+                "{}\nprice {}   volume {}\naverage volume {}\nscans: {}{}{}",
+                m.symbol,
+                if q.last > 0.0 { fmt_price(q.last) } else { "-".into() },
+                if q.volume > 0.0 { compact(q.volume) } else { "-".into() },
+                if q.avg_volume > 0.0 { compact(q.avg_volume) } else { "-".into() },
+                m.scans.iter().map(|&k| crate::scan::KINDS[k].tag).collect::<Vec<_>>().join(" "),
+                if q.shortable_known { format!("\nshares available to short {}", compact(q.shortable)) } else { String::new() },
+                [
+                    info.mcap.map(|v| format!("market cap {}", compact(v))),
+                    info.short_pct.map(|v| format!("short interest {:.1}% of float", v * 100.0)),
+                    info.days_to_cover.map(|v| format!("days to cover {v:.1}")),
+                ]
+                .iter()
+                .flatten()
+                .map(|l| format!("\n{l}"))
+                .collect::<String>(),
+            );
+            let mut x = row_rect.min.x;
+            let mut cell = |c: usize, add: &mut dyn FnMut(&mut Ui)| {
+                let r = Rect::from_min_size(Pos2::new(x, row_rect.min.y), Vec2::new(widths[c], row_rect.height()));
+                x += widths[c] + gap;
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                child.set_clip_rect(r.intersect(ui.clip_rect()));
+                add(&mut child);
+            };
+            let dash = |ui: &mut Ui| {
+                ui.label(RichText::new("-").font(mono(15.0)).color(MUTED));
+            };
+            cell(0, &mut |ui| {
+                ui.label(RichText::new(format!("{}", i + 1)).font(font.clone()).color(MUTED));
+            });
+            cell(1, &mut |ui| {
+                let col = if selected { BLUE } else { TEXT };
+                let r = ui.add(egui::Label::new(RichText::new(&m.symbol).font(font.clone()).color(col)).sense(Sense::click())).on_hover_text(tip.clone());
+                if r.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if r.clicked() {
+                    out.clicked = Some(m.symbol.clone());
+                }
+            });
+            cell(2, &mut |ui| {
+                if q.last > 0.0 {
+                    ui.label(RichText::new(fmt_price(q.last)).font(font.clone()));
+                } else {
+                    dash(ui);
+                }
+            });
+            cell(3, &mut |ui| match q.chg() {
+                Some(c) => {
+                    ui.label(RichText::new(format!("{c:+.1}%")).font(font.clone()).color(if c >= 0.0 { GREEN } else { RED }));
+                }
+                None => dash(ui),
+            });
+            cell(4, &mut |ui| match q.rvol() {
+                Some(r) => {
+                    ui.label(RichText::new(format!("{r:.1}×")).font(font.clone()).color(if r >= 5.0 { AMBER } else { TEXT }));
+                }
+                None => dash(ui),
+            });
+            cell(5, &mut |ui| match info.sqz {
+                Some(v) => {
+                    ui.label(RichText::new(format!("{v}")).font(font.clone()).color(if v >= 70 { AMBER } else { TEXT }));
+                }
+                None => dash(ui),
+            });
+            cell(6, &mut |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut shown = 0;
+                if m.scans.contains(&4) {
+                    pill(ui, "HALT", AMBER);
+                    shown += 1;
+                }
+                for t in info.tags.iter().take(2usize.saturating_sub(shown)) {
+                    let c = match t.tone {
+                        crate::intel::Tone::Info => BLUE,
+                        crate::intel::Tone::Warn => AMBER,
+                        crate::intel::Tone::Bad => RED,
+                    };
+                    pill(ui, &t.text, c);
+                    shown += 1;
+                }
+                if shown == 0 {
+                    dash(ui);
+                }
+            });
+            cell(7, &mut |ui| {
+                let (v, approx) = (info.float, info.float_approx);
+                match v {
+                    Some(v) => {
+                        ui.label(RichText::new(format!("{}{}", if approx { "~" } else { "" }, compact(v))).font(font.clone()).color(MUTED));
+                    }
+                    None => dash(ui),
+                }
+            });
+        }
+    });
+    out
+}
+
+struct Row {
+    price: f64,
+    size: f64,
+    exch: String,
+}
+
+struct DepthView {
+    bids: Vec<Row>, // best first
+    asks: Vec<Row>, // best first
+    quote: Option<Quote>,
+    imbalance: Option<f64>,
+    deltas: [(&'static str, f64); 3],
+    exchanges: Vec<String>,
+    /// Exchanges shown from their own top-of-book quote only.
+    top_only: Vec<String>,
+    /// (long?, shares, avg price, pnl, pnl %). None = flat.
+    position: Option<(bool, u32, f64, f64, f64)>,
+}
+
+fn demo_depth() -> DepthView {
+    let rows = |v: &[(f64, u32, &str)]| v.iter().map(|(p, s, e)| Row { price: *p, size: *s as f64, exch: e.to_string() }).collect();
+    DepthView {
+        bids: rows(demo::BIDS),
+        asks: rows(demo::ASKS),
+        quote: Some(Quote { bid: 5.69, ask: 5.71, bid_size: 2200.0, ask_size: 645.0 }),
+        imbalance: Some(0.31),
+        deltas: [("10s", 850.0), ("1m", 4200.0), ("5m", -1300.0)],
+        exchanges: vec![],
+        top_only: vec![],
+        position: Some((true, 400, 5.50, 80.0, 3.64)),
+    }
+}
+
+/// Same price gets the same tint on a side. Keyed on the price rounded to 1e-6.
+fn level_tints(rows: &[Row], offset: usize) -> Vec<Color32> {
+    let mut order: Vec<i64> = vec![];
+    rows.iter()
+        .map(|r| {
+            let k = (r.price * 1e6).round() as i64;
+            if !order.contains(&k) {
+                order.push(k);
+            }
+            LEVEL_TINTS[(order.iter().position(|x| *x == k).unwrap() + offset) % LEVEL_TINTS.len()]
+        })
+        .collect()
+}
+
+fn signed_k(v: f64) -> String {
+    let sign = if v >= 0.0 { "+" } else { "-" };
+    if v.abs() >= 1000.0 {
+        format!("{sign}{:.1}K", v.abs() / 1000.0)
+    } else {
+        format!("{sign}{}", v.abs() as u64)
+    }
+}
+
+fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str) {
+    let demo_view;
+    let d = match live {
+        Some(d) => d,
+        None => {
+            demo_view = demo_depth();
+            &demo_view
+        }
+    };
+    let is_demo = live.is_none();
+    panel_header(ui, symbol, "Market depth", if is_demo { "demo data" } else { "smart depth, per exchange" });
+    ui.add_space(4.0);
+    let w = ui.available_width();
+
+    // Position banner (green when ahead, red when behind)
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    match d.position {
+        Some((long, qty, avg, pnl, pct)) => {
+            let col = if pnl >= 0.0 { GREEN } else { RED };
+            p.rect_filled(rect, CornerRadius::same(9), col.gamma_multiply(0.16));
+            p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, col), StrokeKind::Inside);
+            let pill = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, rect.center().y - 10.0), Vec2::new(54.0, 20.0));
+            p.rect_filled(pill, CornerRadius::same(10), col);
+            p.text(pill.center(), Align2::CENTER_CENTER, if long { "LONG" } else { "SHORT" }, FontId::proportional(11.0), BG);
+            p.text(Pos2::new(pill.max.x + 10.0, rect.center().y), Align2::LEFT_CENTER, format!("{qty} @ {}", fmt_price(avg)), mono(14.0), col);
+            p.text(Pos2::new(rect.max.x - 70.0, rect.center().y), Align2::RIGHT_CENTER, format!("{}${:.2}", if pnl < 0.0 { "-" } else { "+" }, pnl.abs()), mono(18.0), col);
+            p.text(Pos2::new(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, format!("{pct:+.2}%"), mono(13.0), col);
+        }
+        None => {
+            p.rect_filled(rect, CornerRadius::same(9), BG);
+            p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.text(Pos2::new(rect.min.x + 12.0, rect.center().y), Align2::LEFT_CENTER, "No open position", FontId::proportional(13.0), MUTED);
+        }
+    }
+    ui.add_space(6.0);
+
+    // Imbalance bar and delta chips
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("IMBAL").size(11.0).color(MUTED).strong());
+        let bar_w = (ui.available_width() - 90.0).max(40.0);
+        let (r, _) = ui.allocate_exact_size(Vec2::new(bar_w, 14.0), Sense::hover());
+        let pt = ui.painter_at(r.expand2(Vec2::new(0.0, 3.0)));
+        pt.rect_filled(r, CornerRadius::same(7), Color32::from_rgb(0x1b, 0x23, 0x2d));
+        let i = d.imbalance.unwrap_or(0.0);
+        let col = if i >= 0.0 { GREEN } else { RED };
+        let half = r.width() / 2.0 * ((i.abs() / 0.6).min(1.0) as f32);
+        let fill = if i >= 0.0 {
+            Rect::from_min_max(Pos2::new(r.center().x, r.min.y), Pos2::new(r.center().x + half, r.max.y))
+        } else {
+            Rect::from_min_max(Pos2::new(r.center().x - half, r.min.y), Pos2::new(r.center().x, r.max.y))
+        };
+        pt.rect_filled(fill, CornerRadius::same(7), col);
+        pt.rect_filled(Rect::from_center_size(r.center(), Vec2::new(2.0, 20.0)), 0.0, MUTED);
+        let txt = match d.imbalance {
+            Some(i) => format!("{:+.0}%", i * 100.0),
+            None => "-".into(),
+        };
+        ui.label(RichText::new(txt).font(mono(17.0)).color(col));
+    });
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("DELTA").size(11.0).color(MUTED).strong());
+        for (label, v) in d.deltas {
+            ui.label(RichText::new(format!("Δ{label}")).size(11.0).color(MUTED));
+            ui.label(RichText::new(signed_k(v)).font(mono(12.0)).color(if v >= 0.0 { GREEN } else { RED }));
+        }
+    });
+    ui.add_space(6.0);
+
+    // Best bid x size | spread | best ask x size
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(8), BG);
+    p.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    if let Some(q) = d.quote {
+        let spread = q.ask - q.bid;
+        let mid = (q.ask + q.bid) / 2.0;
+        let pct = if mid > 0.0 { spread / mid * 100.0 } else { 0.0 };
+        p.text(Pos2::new(rect.min.x + 12.0, rect.center().y), Align2::LEFT_CENTER, format!("{} x {}", fmt_price(q.bid), fmt_size(q.bid_size)), mono(14.0), GREEN);
+        p.text(rect.center(), Align2::CENTER_CENTER, format!("{} · {pct:.2}%", fmt_price(spread)), mono(12.0), MUTED);
+        p.text(Pos2::new(rect.max.x - 12.0, rect.center().y), Align2::RIGHT_CENTER, format!("{} x {}", fmt_price(q.ask), fmt_size(q.ask_size)), mono(14.0), RED);
+    } else {
+        p.text(rect.center(), Align2::CENTER_CENTER, "waiting for quote", FontId::proportional(12.0), MUTED);
+    }
+    ui.add_space(8.0);
+
+    // Column headers + rows, two halves
+    let gap = 10.0;
+    let half = ((w - gap) / 2.0).floor();
+    let hdr = |ui: &mut Ui, rect: Rect, cols: [&str; 3], asks: bool| {
+        let pt = ui.painter_at(rect);
+        let f = FontId::proportional(11.0);
+        let (px, ex) = if asks { (rect.min.x + 8.0, rect.max.x - 8.0) } else { (rect.max.x - 8.0, rect.min.x + 8.0) };
+        let (a_pos, a_al) = if asks { (px, Align2::LEFT_CENTER) } else { (ex, Align2::LEFT_CENTER) };
+        let _ = (a_pos, a_al);
+        if asks {
+            pt.text(Pos2::new(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, cols[0], f.clone(), MUTED);
+            pt.text(Pos2::new(rect.center().x + 30.0, rect.center().y), Align2::RIGHT_CENTER, cols[1], f.clone(), MUTED);
+            pt.text(Pos2::new(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER, cols[2], f, MUTED);
+        } else {
+            pt.text(Pos2::new(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, cols[0], f.clone(), MUTED);
+            pt.text(Pos2::new(rect.center().x + 10.0, rect.center().y), Align2::RIGHT_CENTER, cols[1], f.clone(), MUTED);
+            pt.text(Pos2::new(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER, cols[2], f, MUTED);
+        }
+    };
+    let x0 = ui.cursor().min.x;
+    let y0 = ui.cursor().min.y;
+    let hb = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(half, 16.0));
+    let ha = Rect::from_min_size(Pos2::new(x0 + half + gap, y0), Vec2::new(half, 16.0));
+    hdr(ui, hb, ["EXCH", "SIZE", "PRICE"], false);
+    hdr(ui, ha, ["PRICE", "SIZE", "EXCH"], true);
+    ui.allocate_space(Vec2::new(w, 18.0));
+
+    let (bt, at) = (level_tints(&d.bids, 0), level_tints(&d.asks, 3));
+    let n = d.bids.len().max(d.asks.len());
+    let row_h = 28.0;
+    let top = ui.cursor().min;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, n as f32 * (row_h + 2.0)), Sense::hover());
+    let _ = rect;
+    let pt = ui.painter();
+    for i in 0..n {
+        let y = top.y + i as f32 * (row_h + 2.0);
+        if let Some(r) = d.bids.get(i) {
+            let rr = Rect::from_min_size(Pos2::new(top.x, y), Vec2::new(half, row_h));
+            depth_row(pt, rr, r, bt[i], false, false);
+        }
+        if let Some(r) = d.asks.get(i) {
+            let rr = Rect::from_min_size(Pos2::new(top.x + half + gap, y), Vec2::new(half, row_h));
+            let flagged = is_demo && (r.price - 5.71).abs() < 1e-9 && r.exch == "IEX";
+            depth_row(pt, rr, r, at[i], true, flagged);
+        }
+    }
+    if is_demo {
+        ui.label(RichText::new("Possible hidden seller · IEX @ 5.71 · 6 refills, 1,280 sh executed (demo)").size(12.0).color(AMBER));
+    } else {
+        let from = if d.exchanges.is_empty() { "none yet".to_string() } else { d.exchanges.join(", ") };
+        ui.label(RichText::new(format!("Depth feeds: {from}")).size(11.0).color(MUTED));
+        if !d.top_only.is_empty() {
+            ui.add(egui::Label::new(RichText::new(format!("Top of book only (no depth permission): {}", d.top_only.join(", "))).size(11.0).color(MUTED)).wrap());
+        }
+    }
+}
+
+/// One row: bids are EXCH | SIZE | PRICE, asks are PRICE | SIZE | EXCH, numbers right-aligned.
+fn depth_row(pt: &egui::Painter, rect: Rect, r: &Row, bg: Color32, ask: bool, flagged: bool) {
+    let synthetic = r.exch == crate::book::NBBO;
+    let fill = if synthetic { bg.gamma_multiply(0.55) } else { bg };
+    pt.rect_filled(rect, CornerRadius::same(4), fill);
+    if flagged {
+        pt.rect_stroke(rect, CornerRadius::same(4), Stroke::new(2.0, AMBER), StrokeKind::Inside);
+    }
+    if synthetic {
+        pt.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, MUTED), StrokeKind::Inside);
+    }
+    let cy = rect.center().y;
+    let f = mono(13.0);
+    let price = fmt_price(r.price);
+    let size = fmt_size(r.size);
+    let exch = if r.exch.is_empty() { "-" } else { r.exch.as_str() };
+    if ask {
+        pt.text(Pos2::new(rect.min.x + 8.0, cy), Align2::LEFT_CENTER, price, f.clone(), TEXT);
+        pt.text(Pos2::new(rect.center().x + 30.0, cy), Align2::RIGHT_CENTER, size, f.clone(), TEXT);
+        pt.text(Pos2::new(rect.max.x - 8.0, cy), Align2::RIGHT_CENTER, exch, f, TEXT);
+    } else {
+        pt.text(Pos2::new(rect.min.x + 8.0, cy), Align2::LEFT_CENTER, exch, f.clone(), TEXT);
+        pt.text(Pos2::new(rect.center().x + 10.0, cy), Align2::RIGHT_CENTER, size, f.clone(), TEXT);
+        pt.text(Pos2::new(rect.max.x - 8.0, cy), Align2::RIGHT_CENTER, price, f, TEXT);
+    }
+}
+
+/// Big print threshold in shares (will become a setting).
+const BIG_PRINT: f64 = 2000.0;
+
+fn tape(ui: &mut Ui, live: Option<&[(f64, f64, TapeSide)]>, demo_tape: &[(f64, u32)], symbol: &str) {
+    panel_header(ui, symbol, "T&S", if live.is_some() { "" } else { "demo" });
+    let rows: Vec<(f64, f64, TapeSide)> = match live {
+        Some(l) => l.to_vec(),
+        None => demo_tape
+            .iter()
+            .map(|(p, s)| (*p, *s as f64, if *p >= 5.71 { TapeSide::Buy } else if *p <= 5.69 { TapeSide::Sell } else { TapeSide::Mid }))
+            .collect(),
+    };
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for (p, s, side) in rows {
+            let big = s >= BIG_PRINT;
+            let col = match side {
+                TapeSide::Buy => GREEN,
+                TapeSide::Sell => RED,
+                TapeSide::Mid => MUTED,
+            };
+            let h = if big { 32.0 } else { 24.0 };
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+            let pt = ui.painter_at(rect);
+            if big {
+                pt.rect_filled(rect, CornerRadius::same(3), col.gamma_multiply(0.3));
+                pt.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, col), StrokeKind::Inside);
+            }
+            let (fs, tc) = if big { (17.0, Color32::WHITE) } else { (13.0, col) };
+            pt.text(Pos2::new(rect.min.x + 4.0, rect.center().y), Align2::LEFT_CENTER, fmt_price(p), mono(fs), tc);
+            pt.text(Pos2::new(rect.max.x - 4.0, rect.center().y), Align2::RIGHT_CENTER, fmt_size(s), mono(fs), tc);
+        }
+    });
+}

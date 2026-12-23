@@ -1,0 +1,761 @@
+//! TWS / IB Gateway connection, run on background threads.
+//!
+//! The UI never blocks on the network: it sends `Command`s and reads `BrokerEvent`s.
+//! Only read-only requests are made (accounts, P&L, market data). No orders are placed.
+
+use crate::book::{Book, Level, Op};
+use crate::cache::Cache;
+use crate::config::{Config, DataKind};
+use crate::market::{Quote, Tf};
+use crate::scan::{ScanQuote, ScanRow, KINDS};
+use crate::model::Candle;
+use ibapi::accounts::{AccountSummaryResult, AccountSummaryTags};
+use ibapi::client::blocking::Client;
+use ibapi::contracts::Contract;
+use ibapi::market_data::historical::{BarSize, BarTimestamp, ToDuration, WhatToShow};
+use ibapi::contracts::tick_types::TickType;
+use ibapi::market_data::realtime::{DepthOperation, DepthSide, MarketDepths, TickTypes};
+use ibapi::subscriptions::SubscriptionItem;
+use ibapi::market_data::{IgnoreSize, MarketDataType, SmartDepth, TradingHours};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub enum BrokerEvent {
+    Connecting,
+    Connected { accounts: Vec<String>, account: String, server_time: String },
+    Failed(String),
+    Disconnected(String),
+    NetLiquidation(f64),
+    BuyingPower(f64),
+    Pnl { daily: Option<f64>, unrealized: Option<f64>, realized: Option<f64> },
+    Log(String),
+    /// A new symbol feed started; later events with this id belong to it.
+    FeedStarted { id: u64, symbol: String },
+    Bars { id: u64, tf: Tf, bars: Vec<Candle> },
+    Trade { id: u64, ts: u64, price: f64, size: f64 },
+    Quote { id: u64, quote: Quote },
+    Depth { id: u64, book: Book },
+    /// Top-of-book quote of one exchange (for exchanges the depth stream does not cover).
+    ExchQuote { id: u64, exch: String, quote: Quote },
+    /// A full new result list of one scan (index into `scan::KINDS`).
+    Scan { kind: usize, rows: Vec<ScanRow> },
+    /// Price / previous close / volume of a scanner symbol.
+    ScanQuote { symbol: String, quote: ScanQuote },
+}
+
+pub enum Command {
+    SetSymbol(String),
+    /// Stream quotes for these scanner symbols (replaces the previous list).
+    WatchScan(Vec<String>),
+    /// Timeframes the charts currently show; only these are downloaded.
+    SetTfs(Vec<Tf>),
+}
+
+/// Handle to a running connection. Dropping it asks the workers to stop.
+pub struct BrokerHandle {
+    stop: Arc<AtomicBool>,
+    pub events: Receiver<BrokerEvent>,
+    pub commands: Sender<Command>,
+}
+
+impl BrokerHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for BrokerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Clone)]
+struct Out {
+    tx: Sender<BrokerEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Out {
+    fn send(&self, e: BrokerEvent) {
+        let _ = self.tx.send(e);
+        (self.wake)();
+    }
+    fn log(&self, m: impl Into<String>) {
+        self.send(BrokerEvent::Log(m.into()));
+    }
+}
+
+/// Start connecting in the background. `wake` is called after every event so the UI can repaint.
+pub fn connect(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerHandle {
+    let (tx, rx) = mpsc::channel();
+    let (ctx, crx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let out = Out { tx, wake: Arc::new(wake) };
+    std::thread::spawn(move || run(&cfg, &stop2, &out, crx));
+    BrokerHandle { stop, events: rx, commands: ctx }
+}
+
+fn parse(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok()
+}
+
+fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Command>) {
+    if let Some(p) = cfg.problem() {
+        out.send(BrokerEvent::Failed(p));
+        return;
+    }
+    out.send(BrokerEvent::Connecting);
+    let client = match Client::connect(&cfg.address(), cfg.client_id) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            out.send(BrokerEvent::Failed(format!(
+                "Could not connect to {}: {e}. Is TWS running, with API sockets enabled and this client allowed?",
+                cfg.address()
+            )));
+            return;
+        }
+    };
+
+    let accounts = client.managed_accounts().unwrap_or_default();
+    let account = if cfg.account.trim().is_empty() {
+        accounts.first().cloned().unwrap_or_default()
+    } else {
+        cfg.account.trim().to_string()
+    };
+    if account.is_empty() {
+        out.send(BrokerEvent::Failed("TWS did not report any account.".into()));
+        return;
+    }
+    if !cfg.account.trim().is_empty() && !accounts.is_empty() && !accounts.contains(&account) {
+        out.send(BrokerEvent::Failed(format!(
+            "Account {account} is not one of the accounts TWS reports: {}.",
+            accounts.join(", ")
+        )));
+        return;
+    }
+    let server_time = client.server_time().map(|t| t.to_string()).unwrap_or_else(|_| "unknown".into());
+    out.send(BrokerEvent::Connected { accounts, account: account.clone(), server_time });
+
+    let kind = match cfg.data_kind {
+        DataKind::Live => MarketDataType::Realtime,
+        DataKind::Delayed => MarketDataType::Delayed,
+        DataKind::Frozen => MarketDataType::Frozen,
+        DataKind::DelayedFrozen => MarketDataType::DelayedFrozen,
+    };
+    if let Err(e) = client.switch_market_data_type(kind) {
+        out.log(format!("Could not set the market data type: {e}"));
+    }
+
+    let tags = &[AccountSummaryTags::NET_LIQUIDATION, AccountSummaryTags::BUYING_POWER];
+    let summary = client.account_summary("All", tags);
+    let pnl = client.pnl(account.as_str()).subscribe();
+    if let Err(e) = &summary {
+        out.log(format!("Account summary request failed: {e}"));
+    }
+    if let Err(e) = &pnl {
+        out.log(format!("P&L request failed: {e}"));
+    }
+
+    let mut feed_id = 0u64;
+    let mut feed_stop = Arc::new(AtomicBool::new(false));
+    let start_feed = |symbol: &str, feed_stop: &mut Arc<AtomicBool>, feed_id: &mut u64, tfs: &[Tf]| {
+        feed_stop.store(true, Ordering::SeqCst); // stop the previous feed
+        *feed_stop = Arc::new(AtomicBool::new(false));
+        *feed_id += 1;
+        let (id, sym) = (*feed_id, symbol.trim().to_uppercase());
+        out.send(BrokerEvent::FeedStarted { id, symbol: sym.clone() });
+        let contract = Contract::stock(&sym).build();
+        let flags = (stop.clone(), feed_stop.clone());
+        let (c1, o1, k1, s1) = (client.clone(), out.clone(), contract.clone(), flags.clone());
+        let ext = cfg.extended_hours;
+        let (tf_list, sy1) = (tfs.to_vec(), sym.clone());
+        std::thread::spawn(move || history_feed(&c1, &o1, &k1, &sy1, id, &s1, ext, &tf_list));
+        let (c2, o2, k2, s2) = (client.clone(), out.clone(), contract.clone(), flags.clone());
+        std::thread::spawn(move || tick_feed(&c2, &o2, &k2, id, &s2));
+        let (c3, o3, k3, s3) = (client.clone(), out.clone(), contract, flags.clone());
+        std::thread::spawn(move || depth_feed(&c3, &o3, &k3, id, &s3));
+        // Top-of-book quotes straight from the exchanges the depth stream refuses (label, routing name).
+        for (label, route) in EXCH_QUOTES {
+            let (c, o, f, sy) = (client.clone(), out.clone(), flags.clone(), sym.clone());
+            std::thread::spawn(move || exchange_quote_feed(&c, &o, &sy, label, route, id, &f));
+        }
+    };
+    let mut wanted: Vec<Tf> = vec![];
+    let mut fetched: Vec<Tf> = vec![];
+    let mut cur_symbol = cfg.symbol.trim().to_uppercase();
+    start_feed(&cfg.symbol, &mut feed_stop, &mut feed_id, &wanted);
+
+    // One subscription per scan code; each answers with a full replacement list now and then.
+    for (k, kind) in KINDS.iter().enumerate() {
+        let (c, o, f) = (client.clone(), out.clone(), stop.clone());
+        let (lo, hi, rows) = (cfg.scan_min_price, cfg.scan_max_price, cfg.scan_rows);
+        std::thread::spawn(move || scan_feed(&c, &o, k, kind.code, lo, hi, rows, &f));
+    }
+    let mut watch_stop = Arc::new(AtomicBool::new(false));
+
+    while !stop.load(Ordering::SeqCst) {
+        while let Ok(cmd) = commands.try_recv() {
+            match cmd {
+                Command::SetSymbol(s) if !s.trim().is_empty() => {
+                    cur_symbol = s.trim().to_uppercase();
+                    fetched = wanted.clone();
+                    start_feed(&s, &mut feed_stop, &mut feed_id, &wanted);
+                }
+                Command::SetTfs(tfs) => {
+                    // Download only timeframes that this feed has not fetched yet.
+                    let new: Vec<Tf> = tfs.iter().copied().filter(|t| !fetched.contains(t)).collect();
+                    wanted = tfs;
+                    if !new.is_empty() {
+                        fetched.extend(new.iter().copied());
+                        let (c, o, k) = (client.clone(), out.clone(), Contract::stock(&cur_symbol).build());
+                        let flags = (stop.clone(), feed_stop.clone());
+                        let (id, sy, ext) = (feed_id, cur_symbol.clone(), cfg.extended_hours);
+                        std::thread::spawn(move || history_feed(&c, &o, &k, &sy, id, &flags, ext, &new));
+                    }
+                }
+                Command::SetSymbol(_) => {}
+                Command::WatchScan(symbols) => {
+                    watch_stop.store(true, Ordering::SeqCst);
+                    watch_stop = Arc::new(AtomicBool::new(false));
+                    for sym in symbols {
+                        let (c, o, f) = (client.clone(), out.clone(), (stop.clone(), watch_stop.clone()));
+                        std::thread::spawn(move || scan_quote_feed(&c, &o, &sym, &f));
+                    }
+                }
+            }
+        }
+        if !client.is_connected() {
+            feed_stop.store(true, Ordering::SeqCst);
+            watch_stop.store(true, Ordering::SeqCst);
+            out.send(BrokerEvent::Disconnected("Connection to TWS was lost.".into()));
+            return;
+        }
+        if let Ok(sub) = &summary {
+            for item in sub.try_iter_data() {
+                match item {
+                    Ok(AccountSummaryResult::Summary(s)) if s.account == account => match s.tag.as_str() {
+                        AccountSummaryTags::NET_LIQUIDATION => {
+                            if let Some(v) = parse(&s.value) {
+                                out.send(BrokerEvent::NetLiquidation(v));
+                            }
+                        }
+                        AccountSummaryTags::BUYING_POWER => {
+                            if let Some(v) = parse(&s.value) {
+                                out.send(BrokerEvent::BuyingPower(v));
+                            }
+                        }
+                        _ => {}
+                    },
+                    Ok(_) => {}
+                    Err(e) => out.log(format!("Account summary: {e}")),
+                }
+            }
+        }
+        if let Ok(sub) = &pnl {
+            for item in sub.try_iter_data() {
+                match item {
+                    Ok(p) => out.send(BrokerEvent::Pnl { daily: p.daily_pnl, unrealized: p.unrealized_pnl, realized: p.realized_pnl }),
+                    Err(e) => out.log(format!("P&L: {e}")),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    feed_stop.store(true, Ordering::SeqCst);
+    watch_stop.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300)); // let feed threads drop their subscriptions
+    client.disconnect();
+    out.send(BrokerEvent::Disconnected("Disconnected.".into()));
+}
+
+/// (name shown in the depth panel, routing exchange used for the request)
+const EXCH_QUOTES: [(&str, &str); 5] = [("NASDAQ", "ISLAND"), ("ARCA", "ARCA"), ("BATS", "BATS"), ("NYSE", "NYSE"), ("BEX", "BEX")];
+
+type Flags = (Arc<AtomicBool>, Arc<AtomicBool>);
+
+fn stopped(f: &Flags) -> bool {
+    f.0.load(Ordering::SeqCst) || f.1.load(Ordering::SeqCst)
+}
+
+fn bar_time(t: &BarTimestamp) -> u64 {
+    match t {
+        BarTimestamp::DateTime(dt) => dt.unix_timestamp().max(0) as u64,
+        BarTimestamp::Date(d) => d.midnight().assume_utc().unix_timestamp().max(0) as u64,
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn bar_size(tf: Tf) -> BarSize {
+    match tf {
+        Tf::S10 => BarSize::Sec10,
+        Tf::M1 => BarSize::Min,
+        Tf::M5 => BarSize::Min5,
+        Tf::M15 => BarSize::Min15,
+        Tf::H1 => BarSize::Hour,
+        Tf::D1 => BarSize::Day,
+    }
+}
+
+/// How far back to ask TWS for. `cached_age` is how old the newest cached bar is, when there is a usable cache.
+fn history_duration(tf: Tf, cached_age: Option<u64>) -> ibapi::market_data::historical::Duration {
+    let full = || match tf {
+        Tf::S10 => 3600.seconds(),
+        Tf::M1 => 1.days(),
+        Tf::M5 => 3.days(),
+        Tf::M15 => 5.days(),
+        Tf::H1 => 2.weeks(),
+        Tf::D1 => 3.months(),
+    };
+    let Some(age) = cached_age else { return full() };
+    if age >= tf.window() {
+        return full();
+    }
+    // Start one bar before the newest cached bar (it may have been unfinished), plus a margin.
+    let secs = age + 2 * tf.secs();
+    if tf == Tf::D1 {
+        ((age / 86_400 + 2) as i32).days()
+    } else if secs <= 86_400 {
+        (secs.max(60) as i32).seconds()
+    } else {
+        (secs.div_ceil(86_400) as i32).days()
+    }
+}
+
+/// Download history for the given timeframes. Bars already in the local cache are shown first and only
+/// the missing recent part is requested from TWS.
+fn history_feed(client: &Client, out: &Out, contract: &Contract, symbol: &str, id: u64, flags: &Flags, extended: bool, tfs: &[Tf]) {
+    let hours = if extended { TradingHours::Extended } else { TradingHours::Regular };
+    let mut cache = match Cache::open() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            out.log(format!("Bar cache unavailable ({e}); downloading everything."));
+            None
+        }
+    };
+    for &tf in tfs {
+        if stopped(flags) {
+            return;
+        }
+        let now = unix_now();
+        let since = now.saturating_sub(tf.window());
+        // Usable only if an earlier complete download reached back at least as far as we need now.
+        let mut newest_cached = None;
+        if let Some(db) = &cache {
+            if db.covered_from(symbol, tf, extended).is_some_and(|from| from <= since) {
+                let bars = db.load(symbol, tf, extended, since);
+                newest_cached = bars.last().map(|b| b.t);
+                if !bars.is_empty() {
+                    out.send(BrokerEvent::Bars { id, tf, bars });
+                }
+            }
+        }
+        let age = newest_cached.map(|t| now.saturating_sub(t));
+        let res = client
+            .historical_data(contract, bar_size(tf))
+            .duration(history_duration(tf, age))
+            .what_to_show(WhatToShow::Trades)
+            .trading_hours(hours)
+            .fetch();
+        match res {
+            Ok(h) => {
+                let bars: Vec<Candle> = h
+                    .bars
+                    .iter()
+                    .map(|b| Candle { t: bar_time(&b.date), o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume.unwrap_or(0.0) })
+                    .collect();
+                match cache.as_mut() {
+                    Some(db) => {
+                        if let Err(e) = db.store(symbol, tf, extended, &bars) {
+                            out.log(format!("Bar cache write failed: {e}"));
+                        }
+                        if age.is_none_or(|a| a >= tf.window()) {
+                            db.set_covered(symbol, tf, extended, since);
+                        }
+                        db.prune(symbol, tf, extended, now.saturating_sub(3 * tf.window()));
+                        out.log(format!("{symbol} {}: {} bars downloaded{}", tf.label(), bars.len(), if age.is_some() { " (rest from cache)" } else { "" }));
+                        out.send(BrokerEvent::Bars { id, tf, bars: db.load(symbol, tf, extended, since) });
+                    }
+                    None => out.send(BrokerEvent::Bars { id, tf, bars }),
+                }
+            }
+            Err(e) => out.log(format!("{} history: {e}", tf.label())),
+        }
+    }
+}
+
+fn tick_feed(client: &Client, out: &Out, contract: &Contract, id: u64, flags: &Flags) {
+    let trades = client.tick_by_tick(contract).all_last();
+    let quotes = client.tick_by_tick(contract).bid_ask(IgnoreSize::No);
+    if let Err(e) = &trades {
+        out.log(format!("Trades stream: {e}"));
+    }
+    if let Err(e) = &quotes {
+        out.log(format!("Quotes stream: {e}"));
+    }
+    while !stopped(flags) {
+        if let Ok(sub) = &trades {
+            for t in sub.try_iter_data() {
+                match t {
+                    Ok(t) => out.send(BrokerEvent::Trade { id, ts: t.time.unix_timestamp().max(0) as u64, price: t.price, size: t.size }),
+                    Err(e) => out.log(format!("Trades stream: {e}")),
+                }
+            }
+        }
+        if let Ok(sub) = &quotes {
+            for q in sub.try_iter_data() {
+                match q {
+                    Ok(q) => out.send(BrokerEvent::Quote {
+                        id,
+                        quote: Quote { bid: q.price_bid, ask: q.price_ask, bid_size: q.size_bid, ask_size: q.size_ask },
+                    }),
+                    Err(e) => out.log(format!("Quotes stream: {e}")),
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn exchange_quote_feed(client: &Client, out: &Out, symbol: &str, label: &str, route: &str, id: u64, flags: &Flags) {
+    let contract = Contract::stock(symbol).on_exchange(route).build();
+    let sub = match client.market_data(&contract).subscribe() {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("{label} quote: {e}"));
+            return;
+        }
+    };
+    let mut q = Quote::default();
+    while !stopped(flags) {
+        let mut changed = false;
+        while let Some(item) = sub.try_next() {
+            match item {
+                Ok(SubscriptionItem::Data(t)) => {
+                    let mut set = |tt: &TickType, v: f64, size: bool| {
+                        match (tt, size) {
+                            (TickType::Bid, false) => q.bid = v,
+                            (TickType::Ask, false) => q.ask = v,
+                            (TickType::BidSize, true) => q.bid_size = v,
+                            (TickType::AskSize, true) => q.ask_size = v,
+                            _ => return,
+                        }
+                        changed = true;
+                    };
+                    match &t {
+                        TickTypes::Price(p) => set(&p.tick_type, p.price, false),
+                        TickTypes::Size(z) => set(&z.tick_type, z.size, true),
+                        TickTypes::PriceSize(ps) => {
+                            set(&ps.price_tick_type, ps.price, false);
+                            set(&ps.size_tick_type, ps.size, true);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(SubscriptionItem::Notice(n)) => out.log(format!("{label} quote notice {}: {}", n.code, n.message)),
+                Ok(_) => {}
+                Err(e) => out.log(format!("{label} quote: {e}")),
+            }
+        }
+        if changed {
+            out.send(BrokerEvent::ExchQuote { id, exch: label.to_string(), quote: q });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// One market scan (e.g. top % gainers on US stocks). Each Data item is the complete current list.
+fn scan_feed(client: &Client, out: &Out, kind: usize, code: &str, min_price: f64, max_price: f64, rows: u16, stop: &Arc<AtomicBool>) {
+    let mut sub = ibapi::scanner::ScannerSubscription::new("STK", code);
+    sub.location_code = Some("STK.US.MAJOR".to_string());
+    sub.number_of_rows = Some(rows.max(1));
+    sub.above_price = Some(min_price);
+    sub.below_price = Some(max_price);
+    let subscription = match client.scanner_subscription(&sub) {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("Scan {code}: {e}"));
+            return;
+        }
+    };
+    while !stop.load(Ordering::SeqCst) {
+        while let Some(item) = subscription.try_next() {
+            match item {
+                Ok(SubscriptionItem::Data(list)) => {
+                    let rows = list
+                        .iter()
+                        .map(|d| ScanRow { rank: d.rank + 1, conid: d.contract.contract_id, symbol: d.contract.symbol.to_string() })
+                        .collect();
+                    out.send(BrokerEvent::Scan { kind, rows });
+                }
+                Ok(SubscriptionItem::Notice(n)) => out.log(format!("Scan {code} notice {}: {}", n.code, n.message)),
+                Ok(_) => {}
+                Err(e) => out.log(format!("Scan {code}: {e}")),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Last price, previous close and volume of one scanner symbol (SMART routing).
+fn scan_quote_feed(client: &Client, out: &Out, symbol: &str, flags: &Flags) {
+    let contract = Contract::stock(symbol).build();
+    let sub = match client.market_data(&contract).generic_ticks([ibapi::market_data::realtime::GenericTick::MISC_STATS, ibapi::market_data::realtime::GenericTick::SHORTABLE]).subscribe() {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("Scanner quote {symbol}: {e}"));
+            return;
+        }
+    };
+    let mut q = ScanQuote::default();
+    while !stopped(flags) {
+        let mut changed = false;
+        while let Some(item) = sub.try_next() {
+            if let Ok(SubscriptionItem::Data(t)) = item {
+                let mut set = |tt: &TickType, v: f64| {
+                    match tt {
+                        TickType::Last | TickType::DelayedLast => q.last = v,
+                        TickType::Close | TickType::DelayedClose => q.close = v,
+                        TickType::Volume | TickType::DelayedVolume => q.volume = v,
+                        TickType::AvgVolume => q.avg_volume = v,
+                        TickType::ShortableShares => {
+                            q.shortable = v;
+                            q.shortable_known = true;
+                        }
+                        _ => return,
+                    }
+                    changed = true;
+                };
+                match &t {
+                    TickTypes::Price(p) => set(&p.tick_type, p.price),
+                    TickTypes::Size(z) => set(&z.tick_type, z.size),
+                    TickTypes::PriceSize(ps) => set(&ps.price_tick_type, ps.price),
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            out.send(BrokerEvent::ScanQuote { symbol: symbol.to_string(), quote: q });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn op(o: &DepthOperation) -> Option<Op> {
+    match o {
+        DepthOperation::Insert => Some(Op::Insert),
+        DepthOperation::Update => Some(Op::Update),
+        DepthOperation::Delete => Some(Op::Delete),
+        DepthOperation::Unknown(_) => None,
+    }
+}
+
+/// With TRADEDECK_TRACE=1, every depth message is appended to `depth-trace.log` in the
+/// config directory (first 20,000 lines), so a missing exchange can be diagnosed from the raw stream.
+struct Trace(Option<std::fs::File>, usize);
+
+impl Trace {
+    fn new() -> Self {
+        if std::env::var_os("TRADEDECK_TRACE").is_none() {
+            return Trace(None, 0);
+        }
+        let path = dirs::config_dir().map(|d| d.join("tradedeck").join("depth-trace.log"));
+        let file = path.and_then(|p| {
+            std::fs::create_dir_all(p.parent()?).ok()?;
+            std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
+        });
+        Trace(file, 0)
+    }
+    fn line(&mut self, text: String) {
+        use std::io::Write;
+        if let Some(f) = &mut self.0 {
+            if self.1 < 20_000 {
+                self.1 += 1;
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                let _ = writeln!(f, "{t} {text}");
+            }
+        }
+    }
+}
+
+fn depth_feed(client: &Client, out: &Out, contract: &Contract, id: u64, flags: &Flags) {
+    let sub = match client.market_depth(contract, 10).smart_depth(SmartDepth::Yes).subscribe() {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("Market depth: {e}"));
+            return;
+        }
+    };
+    let mut book = Book::default();
+    let mut trace = Trace::new();
+    trace.line(format!("--- depth feed start id={id} contract={} ---", contract.symbol));
+    while !stopped(flags) {
+        let mut changed = false;
+        while let Some(item) = sub.try_next() {
+            let item = match item {
+                Ok(i) => i,
+                Err(e) => {
+                    out.log(format!("Market depth: {e}"));
+                    continue;
+                }
+            };
+            match item {
+                SubscriptionItem::Data(MarketDepths::MarketDepthL2(r)) => {
+                    trace.line(format!("L2 {:?} {:?} pos={} {} {} {} smart={}", r.operation, r.side, r.position, r.market_maker, r.price, r.size, r.is_smart_depth));
+                    if let Some(o) = op(&r.operation) {
+                        book.apply(r.side == DepthSide::Bid, o, r.position.max(0) as usize, Level { price: r.price, size: r.size, exch: r.market_maker });
+                        changed = true;
+                    }
+                }
+                SubscriptionItem::Data(MarketDepths::MarketDepth(r)) => {
+                    trace.line(format!("L1 {:?} {:?} pos={} {} {}", r.operation, r.side, r.position, r.price, r.size));
+                    if let Some(o) = op(&r.operation) {
+                        book.apply(r.side == DepthSide::Bid, o, r.position.max(0) as usize, Level { price: r.price, size: r.size, exch: String::new() });
+                        changed = true;
+                    }
+                }
+                SubscriptionItem::Data(MarketDepths::Reset) => {
+                    book.clear();
+                    changed = true;
+                }
+                SubscriptionItem::Data(MarketDepths::Reroute(_)) => out.log("Depth: TWS asked to reroute this request (not supported yet)."),
+                // TWS names the exchanges that feed the depth stream in a notice (code 2152).
+                SubscriptionItem::Notice(n) => {
+                    trace.line(format!("NOTICE {} {}", n.code, n.message));
+                    out.log(format!("Depth notice {}: {}", n.code, n.message))
+                }
+                // Items were dropped: the book may be stale, so start it again from the next updates.
+                SubscriptionItem::Gap(_) => {
+                    trace.line("GAP".into());
+                    out.log("Depth: updates were missed, book cleared.");
+                    book.clear();
+                    changed = true;
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+        if changed {
+            out.send(BrokerEvent::Depth { id, book: book.clone() });
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulated feed (set TRADEDECK_SIM=1). Produces the same events as the real broker
+// so the charts, depth and tape can be judged when the market is closed or TWS is
+// not available. Data is random and has nothing to do with any real instrument.
+// ---------------------------------------------------------------------------
+
+pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerHandle {
+    use crate::demo::Rng;
+    let (tx, rx) = mpsc::channel();
+    let (ctx, crx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let out = Out { tx, wake: Arc::new(wake) };
+    std::thread::spawn(move || {
+        out.send(BrokerEvent::Connecting);
+        out.send(BrokerEvent::Connected { accounts: vec!["DUSIM000".into()], account: "DUSIM000".into(), server_time: "simulated".into() });
+        out.send(BrokerEvent::NetLiquidation(52_480.25));
+        out.send(BrokerEvent::BuyingPower(209_921.0));
+        out.send(BrokerEvent::Pnl { daily: Some(312.4), unrealized: Some(180.0), realized: Some(132.4) });
+        out.log("SIMULATED feed: data is random.");
+        let mut id = 0u64;
+        let mut symbol = cfg.symbol.clone();
+        let mut rng = Rng::new(99);
+        let mut price = 5.70_f64;
+        let mut scale = 1.0_f64;
+        let mut started = true;
+        let mut scan_t = 0u32;
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        while !stop2.load(Ordering::SeqCst) {
+            while let Ok(cmd) = crx.try_recv() {
+                if let Command::SetSymbol(s) = cmd {
+                    symbol = s.trim().to_uppercase();
+                    started = true;
+                }
+            }
+            if scan_t == 0 {
+                for (k, off) in [0usize, 3, 7, 11, 15].iter().enumerate() {
+                    let names = crate::demo::SCAN;
+                    let rows = (0..8).map(|r| { let (sy, _, _, _) = names[(off + r * 2) % names.len()]; ScanRow { rank: r as i32 + 1, conid: ((off + r * 2) % names.len()) as i32 + 100, symbol: sy.to_string() } }).collect();
+                    out.send(BrokerEvent::Scan { kind: k, rows });
+                }
+                for (sy, chg, rvol, _) in crate::demo::SCAN {
+                    out.send(BrokerEvent::ScanQuote { symbol: sy.to_string(), quote: ScanQuote { last: 2.0 * (1.0 + chg / 100.0), close: 2.0, volume: rvol * 400_000.0, avg_volume: 400_000.0, shortable: 150_000.0 * (1.0 + rvol), shortable_known: true } });
+                }
+            }
+            scan_t = (scan_t + 1) % 40;
+            if started {
+                started = false;
+                id += 1;
+                // OMSW reproduces a sub-dollar stock whose best bid/ask come from exchanges without depth.
+                (price, scale) = if symbol == "OMSW" { (0.8750, 0.875 / 5.70) } else { (5.70, 1.0) };
+                out.send(BrokerEvent::FeedStarted { id, symbol: symbol.clone() });
+                for (tf, n, vol, drift) in [(Tf::M1, 90, 0.05, 0.002), (Tf::M5, 60, 0.09, 0.004), (Tf::M15, 80, 0.12, 0.005), (Tf::H1, 80, 0.2, 0.008), (Tf::D1, 60, 0.35, 0.01), (Tf::S10, 120, 0.02, 0.0008)] {
+                    let mut bars = crate::demo::candles(n, 11 + n as u64, price, vol * scale, drift * scale);
+                    let end = now() / tf.secs() * tf.secs();
+                    let len = bars.len() as u64;
+                    for (i, b) in bars.iter_mut().enumerate() {
+                        b.t = end - (len - i as u64) * tf.secs();
+                        b.v *= 10_000.0;
+                    }
+                    out.send(BrokerEvent::Bars { id, tf, bars });
+                }
+            }
+            // a burst of trades, then a refreshed quote and book
+            let tick = if scale < 1.0 { 0.0001 } else { 0.01 };
+            for _ in 0..(1 + (rng.next() * 3.0) as usize) {
+                price = ((price + (rng.next() - 0.5) * 0.02 * scale) / tick).round() * tick;
+                let big = rng.next() > 0.93;
+                let size = if big { 2000.0 + rng.next() * 3000.0 } else { 100.0 * (1.0 + (rng.next() * 6.0).floor()) };
+                out.send(BrokerEvent::Quote { id, quote: Quote { bid: price - tick, ask: price + tick, bid_size: if scale < 1.0 { 23_200.0 } else { 1500.0 }, ask_size: 900.0 } });
+                let side_price = if rng.next() > 0.5 { price + tick } else { price - tick };
+                out.send(BrokerEvent::Trade { id, ts: now(), price: side_price, size });
+            }
+            let mut book = Book::default();
+            let exch: &[&str] = if scale < 1.0 { &["DRCTEDGE", "MEMX", "T24X"] } else { &["NSDQ", "ARCA", "IEX", "EDGX", "BATS", "MEMX"] };
+            let n_rows = if scale < 1.0 { 3 } else { 8 };
+            for i in 0..n_rows {
+                let lvl = (i / 2) as f64 * 0.01 * if scale < 1.0 { 0.1 } else { 1.0 } + if scale < 1.0 { 0.0003 } else { 0.0 };
+                let e = |r: f64| exch[(r * exch.len() as f64) as usize % exch.len()].to_string();
+                book.apply(true, Op::Insert, i, Level { price: price - tick - lvl, size: 100.0 * (1.0 + (rng.next() * 20.0).floor()), exch: e(rng.next()) });
+                book.apply(false, Op::Insert, i, Level { price: price + tick + lvl, size: 100.0 * (1.0 + (rng.next() * 20.0).floor()), exch: e(rng.next()) });
+            }
+            if scale < 1.0 {
+                out.send(BrokerEvent::ExchQuote { id, exch: "ARCA".into(), quote: Quote { bid: price - tick, ask: price + tick, bid_size: 100.0, ask_size: 800.0 } });
+                out.send(BrokerEvent::ExchQuote { id, exch: "NASDAQ".into(), quote: Quote { bid: price - tick * 6.0, ask: price + tick * 52.0, bid_size: 500.0, ask_size: 1000.0 } });
+            }
+            out.send(BrokerEvent::Depth { id, book });
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        out.send(BrokerEvent::Disconnected("Disconnected.".into()));
+    });
+    BrokerHandle { stop, events: rx, commands: ctx }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_request_is_only_the_missing_part_when_cached() {
+        assert_eq!(history_duration(Tf::M1, None).to_string(), "1 D");
+        assert_eq!(history_duration(Tf::M1, Some(600)).to_string(), "720 S"); // 10 min old + 2 bars
+        assert_eq!(history_duration(Tf::M1, Some(3 * 3600)).to_string(), "10920 S");
+        assert_eq!(history_duration(Tf::M5, Some(2 * 86_400)).to_string(), "3 D");
+        assert_eq!(history_duration(Tf::D1, Some(3 * 86_400)).to_string(), "5 D");
+        // cache older than the window: download the whole window again
+        assert_eq!(history_duration(Tf::M1, Some(2 * 86_400)).to_string(), "1 D");
+        assert_eq!(history_duration(Tf::D1, Some(200 * 86_400)).to_string(), "3 M");
+    }
+}

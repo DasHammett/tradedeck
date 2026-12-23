@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tradedeck workspace</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+@font-face{font-family:'Kibernetyk Mono';src:url(/_blob/5ba9d6a18f9cfa481c89dfa6755ef098) format('truetype');font-weight:400;font-style:normal;font-display:swap}
+body{margin:0}
+button{font-family:Inter,system-ui,sans-serif;cursor:pointer}
+.sc{scrollbar-width:thin;scrollbar-color:#263041 transparent}
+.hb{background:none;border:0;color:inherit;font:inherit;letter-spacing:inherit;padding:0;cursor:pointer}
+.hb:focus-visible{outline:2px solid #6cb6ff;outline-offset:2px}
+.tabs>input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.tabbar label{cursor:pointer;padding:0 18px;height:40px;display:flex;align-items:center;border-radius:8px 8px 0 0;color:#8b98a9;font-size:13px;font-weight:600}
+#t-ord:checked~.tabbar label[for=t-ord],#t-pos:checked~.tabbar label[for=t-pos]{color:#e6edf3;background:#1b232d;box-shadow:inset 0 -2px 0 #6cb6ff}
+#t-ord:focus-visible~.tabbar label[for=t-ord],#t-pos:focus-visible~.tabbar label[for=t-pos]{outline:2px solid #6cb6ff;outline-offset:-2px}
+.pn{display:none}
+#t-ord:checked~.panels .p-ord,#t-pos:checked~.panels .p-pos{display:block}
+.t{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-family:'Kibernetyk Mono',monospace;font-size:13px}
+.t th{font-family:Inter,system-ui,sans-serif;font-size:12px;letter-spacing:1px;font-weight:600;color:#8b98a9;padding:8px 12px;border-bottom:1px solid #263041;background:#151b23}
+.t td{padding:0 12px;height:36px;border-bottom:1px solid #1f2733;color:#e6edf3}
+.t tbody tr:last-child td{border-bottom:0}
+.t tfoot td{border-top:1px solid #263041;background:#1b232d}
+.st th{position:sticky;top:0;z-index:1;padding:8px 8px}
+.st td{height:34px;padding:0 8px}
+</style>
+</helmet>
+<div style="width:1920px;height:1150px;box-sizing:border-box;padding:16px;background:#0d1117;color:#e6edf3;font-family:Inter,system-ui,sans-serif;display:flex;flex-direction:column;gap:12px">
+
+  <div style="height:44px;flex:none;display:flex;align-items:center;gap:24px;padding:0 18px;background:#151b23;border:1px solid #263041;border-radius:12px;white-space:nowrap">
+    <div style="display:flex;align-items:center;gap:12px">
+      <span style="font-family:'Kibernetyk Mono',monospace;font-size:15px">DU1234567</span>
+      <span style="font-size:12px;font-weight:700;letter-spacing:1.2px;padding:2px 8px;border-radius:999px;border:1px solid #e3b341;color:#e3b341">PAPER</span>
+      <span style="display:flex;align-items:center;gap:6px;font-size:13px;color:#8b98a9"><span style="width:8px;height:8px;border-radius:50%;background:#3fb97f;display:inline-block"></span>TWS connected</span>
+    </div>
+    <span style="display:flex;align-items:baseline;gap:8px"><span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">BALANCE</span><span style="font-family:'Kibernetyk Mono',monospace;font-size:18px">$52,480.25</span></span>
+    <span style="display:flex;align-items:baseline;gap:8px"><span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">NET P&amp;L</span><span style="font-family:'Kibernetyk Mono',monospace;font-size:22px;color:#3fb97f">+$492.10</span></span>
+    <span style="display:flex;align-items:baseline;gap:8px"><span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">REALIZED</span><span style="font-family:'Kibernetyk Mono',monospace;font-size:18px;color:#3fb97f">+$412.50</span></span>
+    <span style="display:flex;align-items:baseline;gap:8px"><span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">UNREALIZED</span><span style="font-family:'Kibernetyk Mono',monospace;font-size:18px;color:#3fb97f">+$98.00</span></span>
+    <span style="display:flex;align-items:baseline;gap:8px"><span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">COMMISSIONS</span><span style="font-family:'Kibernetyk Mono',monospace;font-size:18px;color:#f0646e">−$18.40</span></span>
+    <span style="display:flex;align-items:baseline;gap:8px"><span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">TRADES · WIN</span><span style="font-family:'Kibernetyk Mono',monospace;font-size:18px">14 · 64%</span></span>
+    <span style="flex:1"></span>
+    <span style="display:flex;align-items:center;gap:10px;font-size:12px;color:#8b98a9">Loss limit −$500
+      <span style="display:block;width:120px;height:8px;border-radius:4px;background:#1b232d"><span style="display:block;width:3%;height:8px;border-radius:4px;background:#3fb97f"></span></span>
+      <span style="font-family:'Kibernetyk Mono',monospace">0%</span>
+    </span>
+  </div>
+
+  <div style="flex:1;min-height:0;display:flex;gap:12px">
+
+    <div style="width:480px;flex:none;background:#151b23;border:1px solid #263041;border-radius:12px;display:flex;flex-direction:column;min-height:0">
+      <div style="padding:12px 14px 10px;display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <span style="font-size:12px;letter-spacing:1.2px;color:#8b98a9;font-weight:600">SCANNER · 24 STOCKS</span>
+          <span style="display:flex;align-items:center;gap:12px;font-size:12px;color:#8b98a9">
+            <span style="font-family:'Kibernetyk Mono',monospace">14:32:41</span>
+            <button type="button" style="height:28px;padding:0 12px;border-radius:6px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:12px">Filters</button>
+          </span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;font-size:12px;color:#e6edf3">
+          <span style="padding:3px 9px;border-radius:999px;background:#1b232d;border:1px solid #263041"><span style="color:#3fb97f">●</span> % gainers</span>
+          <span style="padding:3px 9px;border-radius:999px;background:#1b232d;border:1px solid #263041"><span style="color:#3fb97f">●</span> 3-min volume</span>
+          <span style="padding:3px 9px;border-radius:999px;background:#1b232d;border:1px solid #263041"><span style="color:#3fb97f">●</span> hot by volume</span>
+          <span style="padding:3px 9px;border-radius:999px;background:#1b232d;border:1px solid #263041"><span style="color:#3fb97f">●</span> high gap</span>
+          <span style="padding:3px 9px;border-radius:999px;background:#1b232d;border:1px solid #263041"><span style="color:#e3b341">●</span> halted</span>
+        </div>
+      </div>
+      <div class="sc" style="flex:1;min-height:0;overflow-y:auto;border-top:1px solid #263041">
+        <table class="t st">
+          <thead><tr>
+            <th scope="col" style="width:7%;text-align:left"><button type="button" class="hb" onClick="{{sortRank}}">#{{ar.rank}}</button></th>
+            <th scope="col" style="width:14%;text-align:left"><button type="button" class="hb" onClick="{{sortSym}}">SYM{{ar.sym}}</button></th>
+            <th scope="col" style="width:13%;text-align:right"><button type="button" class="hb" onClick="{{sortChg}}">CHG%{{ar.chg}}</button></th>
+            <th scope="col" style="width:11%;text-align:right"><button type="button" class="hb" onClick="{{sortRvol}}">RVOL{{ar.rvol}}</button></th>
+            <th scope="col" style="width:10%;text-align:right"><button type="button" class="hb" onClick="{{sortSqz}}">SQZ{{ar.sqz}}</button></th>
+            <th scope="col" style="width:19%;text-align:left">INTEL</th>
+            <th scope="col" style="width:13%;text-align:right"><button type="button" class="hb" onClick="{{sortFloat}}">FLOAT{{ar.flt}}</button></th>
+            <th scope="col" style="width:13%;text-align:right"><button type="button" class="hb" onClick="{{sortCap}}">MCAP{{ar.cap}}</button></th>
+          </tr></thead>
+          <tbody>
+            <sc-for list="{{scan}}" as="s" hint-placeholder-count="24">
+              <tr style="background:{{s.rowBg}}">
+                <td style="text-align:left;color:#8b98a9">{{s.rank}}</td>
+                <th scope="row" style="text-align:left;font-family:'Kibernetyk Mono',monospace;font-size:13px;letter-spacing:0;color:#e6edf3;background:transparent;padding:0 8px;border-bottom:1px solid #1f2733;font-weight:400">{{s.sym}}</th>
+                <td style="text-align:right;color:#3fb97f">{{s.chg}}</td>
+                <td style="text-align:right">{{s.rvol}}</td>
+                <td style="text-align:right;color:{{s.sqzColor}}">{{s.sqz}}</td>
+                <td style="text-align:left"><span style="font-size:11px;padding:2px 6px;border-radius:4px;background:{{s.intelBg}};color:{{s.intelColor}}">{{s.intel}}</span></td>
+                <td style="text-align:right;color:#8b98a9">{{s.flt}}</td>
+                <td style="text-align:right;color:#8b98a9">{{s.cap}}</td>
+              </tr>
+            </sc-for>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:12px">
+
+      <div style="height:270px;flex:none;display:grid;grid-template-columns:minmax(0,48fr) minmax(0,26fr) minmax(0,26fr);gap:12px">
+        <sc-for list="{{charts}}" as="c" hint-placeholder-count="3">
+          <div style="background:#151b23;border:1px solid #263041;border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;min-width:0">
+            <div style="display:flex;align-items:center;gap:12px;height:28px;font-size:12px;color:#8b98a9;white-space:nowrap;overflow:hidden">
+              <span style="font-family:'Kibernetyk Mono',monospace;font-size:13px;padding:2px 8px;border-radius:5px;border:1px solid #6cb6ff;color:#6cb6ff">{{c.title}}</span>
+              <span style="font-family:'Kibernetyk Mono',monospace;color:#e6edf3">ABCD</span>
+              <span style="display:{{c.d9}};color:#c792ea">EMA 9</span>
+              <span style="display:{{c.d20}};color:#56d4dd">EMA 20</span>
+              <span style="display:{{c.dv}};color:#d0d7de">VWAP</span>
+              <span style="display:{{c.dl}};color:#6cb6ff">Avg {{c.avgTxt}}</span>
+              <span style="display:{{c.hintShow}};color:#e3b341;margin-left:auto">{{armText}}</span>
+            </div>
+            <div onMouseMove="{{c.move}}" onMouseUp="{{c.up}}" onMouseLeave="{{c.up}}" style="flex:1;display:flex;min-height:0;user-select:none">
+              <div style="position:relative;flex:1;min-width:0;background:#0d1117;border-radius:6px;overflow:hidden;cursor:{{c.cur}}" onClick="{{c.click}}">
+                <svg viewBox="{{c.vb}}" preserveAspectRatio="none" role="img" aria-label="{{c.aria}}" style="position:absolute;top:0;left:0;width:100%;height:100%;display:block">
+                  <path d="{{c.grid}}" fill="none" stroke="#1c2430" stroke-width="1" vector-effect="non-scaling-stroke"/>
+                  <path d="{{c.volUp}}" fill="rgba(63,185,127,0.30)"/>
+                  <path d="{{c.volDn}}" fill="rgba(240,100,110,0.30)"/>
+                  <path d="{{c.avg}}" fill="none" stroke="#6cb6ff" stroke-width="1" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
+                  <path d="{{c.wickUp}}" fill="none" stroke="#3fb97f" stroke-width="1" vector-effect="non-scaling-stroke"/>
+                  <path d="{{c.wickDn}}" fill="none" stroke="#f0646e" stroke-width="1" vector-effect="non-scaling-stroke"/>
+                  <path d="{{c.bodyUp}}" fill="#3fb97f"/>
+                  <path d="{{c.bodyDn}}" fill="#f0646e"/>
+                  <path d="{{c.vwap}}" fill="none" stroke="#d0d7de" stroke-width="1.2" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+                  <path d="{{c.ema20}}" fill="none" stroke="#56d4dd" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+                  <path d="{{c.ema9}}" fill="none" stroke="#c792ea" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+                </svg>
+              </div>
+              <div style="position:relative;width:52px;font-family:'Kibernetyk Mono',monospace;font-size:12px;color:#8b98a9">
+                <span style="position:absolute;right:0;top:16.4%;transform:translateY(-50%)">{{c.p1}}</span>
+                <span style="position:absolute;right:0;top:32.8%;transform:translateY(-50%)">{{c.p2}}</span>
+                <span style="position:absolute;right:0;top:49.2%;transform:translateY(-50%)">{{c.p3}}</span>
+                <span style="position:absolute;right:0;top:65.6%;transform:translateY(-50%)">{{c.p4}}</span>
+                <span style="position:absolute;right:0;top:{{c.lastTop}}%;transform:translateY(-50%);padding:1px 5px;border-radius:3px;background:#3fb97f;color:#0d1117">5.70</span>
+              <button type="button" onMouseDown="{{c.s1_down}}" onKeyDown="{{c.s1_key}}" aria-label="{{c.s1_aria}}" style="display:{{c.s1_show}};position:absolute;right:0;top:{{c.s1_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c.s1_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c.s1_pill}}</button>
+              <button type="button" onMouseDown="{{c.s2_down}}" onKeyDown="{{c.s2_key}}" aria-label="{{c.s2_aria}}" style="display:{{c.s2_show}};position:absolute;right:0;top:{{c.s2_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c.s2_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c.s2_pill}}</button>
+              <button type="button" onMouseDown="{{c.s3_down}}" onKeyDown="{{c.s3_key}}" aria-label="{{c.s3_aria}}" style="display:{{c.s3_show}};position:absolute;right:0;top:{{c.s3_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c.s3_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c.s3_pill}}</button>
+              <button type="button" onMouseDown="{{c.s4_down}}" onKeyDown="{{c.s4_key}}" aria-label="{{c.s4_aria}}" style="display:{{c.s4_show}};position:absolute;right:0;top:{{c.s4_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c.s4_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c.s4_pill}}</button>
+              <button type="button" onMouseDown="{{c.s5_down}}" onKeyDown="{{c.s5_key}}" aria-label="{{c.s5_aria}}" style="display:{{c.s5_show}};position:absolute;right:0;top:{{c.s5_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c.s5_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c.s5_pill}}</button>
+              </div>
+            </div>
+            <div style="display:flex;justify-content:space-between;height:20px;align-items:flex-end;padding-right:52px;font-family:'Kibernetyk Mono',monospace;font-size:12px;color:#8b98a9">
+              <span>{{c.t1}}</span><span>{{c.t2}}</span><span>{{c.t3}}</span><span>{{c.t4}}</span>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+
+      <div style="height:490px;flex:none;display:grid;grid-template-columns:minmax(0,48fr) minmax(0,38fr) minmax(0,14fr);gap:12px">
+
+        <div style="background:#151b23;border:1px solid #263041;border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;min-width:0">
+          <div style="display:flex;align-items:center;gap:12px;height:28px;font-size:12px;color:#8b98a9;white-space:nowrap;overflow:hidden">
+            <span style="font-family:'Kibernetyk Mono',monospace;font-size:13px;padding:2px 8px;border-radius:5px;border:1px solid #6cb6ff;color:#6cb6ff">10s</span>
+            <span style="font-family:'Kibernetyk Mono',monospace;color:#e6edf3">ABCD</span>
+            <span style="color:#c792ea">EMA 9</span>
+            <span style="color:#56d4dd">EMA 20</span>
+            <span style="color:#d0d7de">VWAP</span>
+            <span style="color:#6cb6ff">Avg {{c10.avgTxt}}</span>
+            <span style="display:flex;gap:6px;margin-left:auto;align-items:center"><span style="display:{{c10.hintShow}};color:#e3b341">{{armText}}</span><button type="button" onClick="{{armBuy}}" style="min-height:24px;padding:0 10px;border-radius:5px;border:1px solid #3fb97f;background:{{buyBg}};color:#3fb97f;font-family:Inter,system-ui,sans-serif;font-size:12px;font-weight:600">Buy · B</button><button type="button" onClick="{{armSell}}" style="min-height:24px;padding:0 10px;border-radius:5px;border:1px solid #f0646e;background:{{sellBg}};color:#f0646e;font-family:Inter,system-ui,sans-serif;font-size:12px;font-weight:600">Sell · S</button><button type="button" onClick="{{cancelAll}}" style="min-height:24px;padding:0 10px;border-radius:5px;border:1px solid #8b98a9;background:#1b232d;color:#8b98a9;font-family:Inter,system-ui,sans-serif;font-size:12px;font-weight:600">Cancel · Esc</button></span>
+          </div>
+          <div onMouseMove="{{c10.move}}" onMouseUp="{{c10.up}}" onMouseLeave="{{c10.up}}" style="flex:1;display:flex;min-height:0;user-select:none">
+            <div style="position:relative;flex:1;min-width:0;background:#0d1117;border-radius:6px;overflow:hidden;cursor:{{c10.cur}}" onClick="{{c10.click}}">
+              <svg viewBox="{{c10.vb}}" preserveAspectRatio="none" role="img" aria-label="{{c10.aria}}" style="position:absolute;top:0;left:0;width:100%;height:100%;display:block">
+                <path d="{{c10.grid}}" fill="none" stroke="#1c2430" stroke-width="1" vector-effect="non-scaling-stroke"/>
+                <path d="{{c10.volUp}}" fill="rgba(63,185,127,0.30)"/>
+                <path d="{{c10.volDn}}" fill="rgba(240,100,110,0.30)"/>
+                <path d="{{c10.avg}}" fill="none" stroke="#6cb6ff" stroke-width="1" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
+                <path d="{{c10.wickUp}}" fill="none" stroke="#3fb97f" stroke-width="1" vector-effect="non-scaling-stroke"/>
+                <path d="{{c10.wickDn}}" fill="none" stroke="#f0646e" stroke-width="1" vector-effect="non-scaling-stroke"/>
+                <path d="{{c10.bodyUp}}" fill="#3fb97f"/>
+                <path d="{{c10.bodyDn}}" fill="#f0646e"/>
+                <path d="{{c10.vwap}}" fill="none" stroke="#d0d7de" stroke-width="1.2" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+                <path d="{{c10.ema20}}" fill="none" stroke="#56d4dd" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+                <path d="{{c10.ema9}}" fill="none" stroke="#c792ea" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+              </svg>
+                <div style="display:{{c10.s1_show}};position:absolute;left:0;right:0;top:{{c10.s1_top}}%;border-top:{{c10.s1_line}};pointer-events:none"></div>
+                <div aria-hidden="true" onMouseDown="{{c10.s1_down}}" style="display:{{c10.s1_show}};position:absolute;left:0;right:0;top:{{c10.s1_top}}%;height:14px;transform:translateY(-50%);cursor:ns-resize"></div>
+                <div onMouseDown="{{c10.s1_down}}" style="display:{{c10.s1_show}};position:absolute;right:6px;top:{{c10.s1_top}}%;transform:translateY(-50%);padding:2px 7px;border-radius:4px;border:1px solid {{c10.s1_col}};background:#151b23;color:{{c10.s1_col}};font-family:'Kibernetyk Mono',monospace;font-size:12px;white-space:nowrap;cursor:ns-resize;user-select:none">{{c10.s1_label}}</div>
+                <div style="display:{{c10.s2_show}};position:absolute;left:0;right:0;top:{{c10.s2_top}}%;border-top:{{c10.s2_line}};pointer-events:none"></div>
+                <div aria-hidden="true" onMouseDown="{{c10.s2_down}}" style="display:{{c10.s2_show}};position:absolute;left:0;right:0;top:{{c10.s2_top}}%;height:14px;transform:translateY(-50%);cursor:ns-resize"></div>
+                <div onMouseDown="{{c10.s2_down}}" style="display:{{c10.s2_show}};position:absolute;right:6px;top:{{c10.s2_top}}%;transform:translateY(-50%);padding:2px 7px;border-radius:4px;border:1px solid {{c10.s2_col}};background:#151b23;color:{{c10.s2_col}};font-family:'Kibernetyk Mono',monospace;font-size:12px;white-space:nowrap;cursor:ns-resize;user-select:none">{{c10.s2_label}}</div>
+                <div style="display:{{c10.s3_show}};position:absolute;left:0;right:0;top:{{c10.s3_top}}%;border-top:{{c10.s3_line}};pointer-events:none"></div>
+                <div aria-hidden="true" onMouseDown="{{c10.s3_down}}" style="display:{{c10.s3_show}};position:absolute;left:0;right:0;top:{{c10.s3_top}}%;height:14px;transform:translateY(-50%);cursor:ns-resize"></div>
+                <div style="display:{{c10.s3_show}};position:absolute;left:6px;top:{{c10.s3_chipTop}}%;transform:translateY(-50%);padding:4px 7px 6px;border-radius:5px;border:1px solid #6cb6ff;background:#151b23;white-space:nowrap">
+                  <div onMouseDown="{{c10.s3_down}}" style="cursor:ns-resize;color:#6cb6ff;font-family:'Kibernetyk Mono',monospace;font-size:12px;user-select:none">{{c10.s3_label}}</div>
+                  <div style="color:{{c10.s3_subCol}};font-family:'Kibernetyk Mono',monospace;font-size:11px;margin-top:1px">{{c10.s3_sub}}</div>
+                  <div style="display:flex;gap:6px;margin-top:4px">
+                    <button type="button" disabled="{{c10.s3_okDis}}" onClick="{{c10.s3_ok}}" style="min-height:24px;padding:0 10px;border-radius:5px;border:1px solid {{c10.s3_okCol}};background:{{c10.s3_okBg}};color:{{c10.s3_okCol}};font-family:Inter,system-ui,sans-serif;font-size:12px;font-weight:600;opacity:{{c10.s3_okOp}}">{{c10.s3_okLabel}}</button>
+                    <button type="button" onClick="{{c10.s3_cancel}}" aria-label="Discard draft" style="min-height:24px;min-width:24px;padding:0;border-radius:5px;border:1px solid #263041;background:#1b232d;color:#8b98a9;font-family:Inter,system-ui,sans-serif;font-size:12px">✕</button>
+                  </div>
+                </div>
+                <div style="display:{{c10.s4_show}};position:absolute;left:0;right:0;top:{{c10.s4_top}}%;border-top:{{c10.s4_line}};pointer-events:none"></div>
+                <div aria-hidden="true" onMouseDown="{{c10.s4_down}}" style="display:{{c10.s4_show}};position:absolute;left:0;right:0;top:{{c10.s4_top}}%;height:14px;transform:translateY(-50%);cursor:ns-resize"></div>
+                <div onMouseDown="{{c10.s4_down}}" style="display:{{c10.s4_show}};position:absolute;right:6px;top:{{c10.s4_top}}%;transform:translateY(-50%);padding:2px 7px;border-radius:4px;border:1px solid {{c10.s4_col}};background:#151b23;color:{{c10.s4_col}};font-family:'Kibernetyk Mono',monospace;font-size:12px;white-space:nowrap;cursor:ns-resize;user-select:none">{{c10.s4_label}}</div>
+                <div style="display:{{c10.s5_show}};position:absolute;left:0;right:0;top:{{c10.s5_top}}%;border-top:{{c10.s5_line}};pointer-events:none"></div>
+                <div aria-hidden="true" onMouseDown="{{c10.s5_down}}" style="display:{{c10.s5_show}};position:absolute;left:0;right:0;top:{{c10.s5_top}}%;height:14px;transform:translateY(-50%);cursor:ns-resize"></div>
+                <div onMouseDown="{{c10.s5_down}}" style="display:{{c10.s5_show}};position:absolute;right:6px;top:{{c10.s5_top}}%;transform:translateY(-50%);padding:2px 7px;border-radius:4px;border:1px solid {{c10.s5_col}};background:#151b23;color:{{c10.s5_col}};font-family:'Kibernetyk Mono',monospace;font-size:12px;white-space:nowrap;cursor:ns-resize;user-select:none">{{c10.s5_label}}</div>
+                <div role="status" style="display:{{c10.msgShow}};position:absolute;left:8px;top:8px;padding:4px 9px;border-radius:5px;background:rgba(21,27,35,0.92);border:1px solid #3fb97f;color:#7ee2b0;font-family:Inter,system-ui,sans-serif;font-size:12px;z-index:4">{{msg}}</div>
+            </div>
+            <div style="position:relative;width:52px;font-family:'Kibernetyk Mono',monospace;font-size:12px;color:#8b98a9">
+              <span style="position:absolute;right:0;top:16.4%;transform:translateY(-50%)">{{c10.p1}}</span>
+              <span style="position:absolute;right:0;top:32.8%;transform:translateY(-50%)">{{c10.p2}}</span>
+              <span style="position:absolute;right:0;top:49.2%;transform:translateY(-50%)">{{c10.p3}}</span>
+              <span style="position:absolute;right:0;top:65.6%;transform:translateY(-50%)">{{c10.p4}}</span>
+              <span style="position:absolute;right:0;top:{{c10.lastTop}}%;transform:translateY(-50%);padding:1px 5px;border-radius:3px;background:#3fb97f;color:#0d1117">5.70</span>
+              <button type="button" onMouseDown="{{c10.s1_down}}" onKeyDown="{{c10.s1_key}}" aria-label="{{c10.s1_aria}}" style="display:{{c10.s1_show}};position:absolute;right:0;top:{{c10.s1_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c10.s1_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c10.s1_pill}}</button>
+              <button type="button" onMouseDown="{{c10.s2_down}}" onKeyDown="{{c10.s2_key}}" aria-label="{{c10.s2_aria}}" style="display:{{c10.s2_show}};position:absolute;right:0;top:{{c10.s2_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c10.s2_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c10.s2_pill}}</button>
+              <button type="button" onMouseDown="{{c10.s3_down}}" onKeyDown="{{c10.s3_key}}" aria-label="{{c10.s3_aria}}" style="display:{{c10.s3_show}};position:absolute;right:0;top:{{c10.s3_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c10.s3_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c10.s3_pill}}</button>
+              <button type="button" onMouseDown="{{c10.s4_down}}" onKeyDown="{{c10.s4_key}}" aria-label="{{c10.s4_aria}}" style="display:{{c10.s4_show}};position:absolute;right:0;top:{{c10.s4_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c10.s4_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c10.s4_pill}}</button>
+              <button type="button" onMouseDown="{{c10.s5_down}}" onKeyDown="{{c10.s5_key}}" aria-label="{{c10.s5_aria}}" style="display:{{c10.s5_show}};position:absolute;right:0;top:{{c10.s5_top}}%;transform:translateY(-50%);z-index:3;padding:1px 5px;border-radius:3px;border:none;background:{{c10.s5_col}};color:#0d1117;font-family:'Kibernetyk Mono',monospace;font-size:12px;cursor:ns-resize">{{c10.s5_pill}}</button>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:space-between;height:20px;align-items:flex-end;padding-right:52px;font-family:'Kibernetyk Mono',monospace;font-size:12px;color:#8b98a9">
+            <span>{{c10.t1}}</span><span>{{c10.t2}}</span><span>{{c10.t3}}</span><span>{{c10.t4}}</span>
+          </div>
+        </div>
+
+        <div style="background:#151b23;border:1px solid #263041;border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;min-width:0">
+          <div style="display:flex;align-items:center;gap:10px;height:44px;padding:0 12px;border-radius:10px;background:rgba(63,185,127,0.16);border:1px solid #3fb97f;color:#7ee2b0;white-space:nowrap">
+            <span style="font-size:12px;font-weight:700;letter-spacing:1.5px;padding:3px 9px;border-radius:999px;background:#3fb97f;color:#0d1117">LONG</span>
+            <span style="font-family:'Kibernetyk Mono',monospace;font-size:14px">400 @ 5.50</span>
+            <span style="flex:1"></span>
+            <span style="font-family:'Kibernetyk Mono',monospace;font-size:19px">+$80.00</span>
+            <span style="font-family:'Kibernetyk Mono',monospace;font-size:13px">+3.64%</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;height:36px;white-space:nowrap">
+            <span style="font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">IMBAL</span>
+            <div style="position:relative;flex:1;min-width:40px;height:14px;border-radius:7px;background:#1b232d">
+              <div style="position:absolute;top:0;bottom:0;left:50%;width:{{imbWidth}}%;border-radius:7px;background:#3fb97f"></div>
+              <div style="position:absolute;top:-3px;bottom:-3px;left:50%;width:2px;background:#8b98a9"></div>
+            </div>
+            <span style="font-family:'Kibernetyk Mono',monospace;font-size:17px;color:#3fb97f">{{imbText}}</span>
+            <sc-for list="{{deltas}}" as="d" hint-placeholder-count="3">
+              <span style="font-family:'Kibernetyk Mono',monospace;font-size:12px;color:#8b98a9">Δ{{d.label}} <span style="color:{{d.color}}">{{d.value}}</span></span>
+            </sc-for>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;height:32px;padding:0 12px;border-radius:8px;background:#0d1117;border:1px solid #263041;font-family:'Kibernetyk Mono',monospace;font-size:14px">
+            <span style="color:#3fb97f">{{bestBid}}</span>
+            <span style="color:#8b98a9;font-size:12px">{{spread}}</span>
+            <span style="color:#f0646e">{{bestAsk}}</span>
+          </div>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px">
+            <div style="display:grid;grid-template-columns:80px minmax(0,1fr) 52px;gap:6px;padding:0 8px;font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">
+              <span>EXCH</span><span style="text-align:right">SIZE</span><span style="text-align:right">PRICE</span>
+            </div>
+            <div style="display:grid;grid-template-columns:52px minmax(0,1fr) 80px;gap:6px;padding:0 8px;font-size:12px;letter-spacing:1px;color:#8b98a9;font-weight:600">
+              <span>PRICE</span><span style="text-align:right">SIZE</span><span style="text-align:right">EXCH</span>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;align-items:start">
+            <div style="display:flex;flex-direction:column;gap:2px">
+              <sc-for list="{{bids}}" as="r" hint-placeholder-count="8">
+                <div style="display:grid;grid-template-columns:80px minmax(0,1fr) 52px;gap:6px;align-items:center;height:28px;padding:0 8px;border-radius:4px;background:{{r.bg}};font-family:'Kibernetyk Mono',monospace;font-size:13px">
+                  <span>{{r.exch}}</span>
+                  <span style="text-align:right">{{r.size}}</span>
+                  <span style="text-align:right">{{r.price}}</span>
+                </div>
+              </sc-for>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:2px">
+              <sc-for list="{{asks}}" as="r" hint-placeholder-count="8">
+                <div style="display:grid;grid-template-columns:52px minmax(0,1fr) 80px;gap:6px;align-items:center;height:28px;padding:0 8px;border-radius:4px;background:{{r.bg}};outline:{{r.ring}};outline-offset:-2px;font-family:'Kibernetyk Mono',monospace;font-size:13px">
+                  <span>{{r.price}}</span>
+                  <span style="text-align:right">{{r.size}}</span>
+                  <span style="display:flex;justify-content:flex-end;align-items:center;gap:4px">
+                    <sc-if value="{{r.hidden}}" hint-placeholder-val="{{false}}">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#e3b341" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Possible hidden seller"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg>
+                    </sc-if>
+                    <span>{{r.exch}}</span>
+                  </span>
+                </div>
+              </sc-for>
+            </div>
+          </div>
+          <div style="margin-top:auto;font-size:13px;color:#e3b341">{{hiddenText}}</div>
+        </div>
+
+        <div style="background:#151b23;border:1px solid #263041;border-radius:12px;padding:12px 0 0;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden">
+          <div style="padding:0 14px 8px;font-size:12px;color:#8b98a9;white-space:nowrap">
+            <span style="letter-spacing:1.2px;font-weight:600">TIME &amp; SALES</span>
+          </div>
+          <div class="sc" style="flex:1;min-height:0;overflow-y:auto;border-top:1px solid #263041">
+            <sc-for list="{{tape}}" as="t" hint-placeholder-count="20">
+              <div style="display:grid;grid-template-columns:52px minmax(0,1fr);align-items:center;height:{{t.h}};padding:0 14px;background:{{t.bg}};box-shadow:{{t.ring}};font-family:'Kibernetyk Mono',monospace;font-size:13px;color:{{t.color}}">
+                <span>{{t.price}}</span>
+                <span style="text-align:right;font-size:{{t.fs}}">{{t.size}}</span>
+              </div>
+            </sc-for>
+          </div>
+        </div>
+      </div>
+
+      <div class="tabs" style="position:relative;flex:1;min-height:0;background:#151b23;border:1px solid #263041;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+        <input type="radio" name="bottom-tab" id="t-ord" checked aria-label="Orders">
+        <input type="radio" name="bottom-tab" id="t-pos" aria-label="Open positions">
+        <div class="tabbar" style="display:flex;gap:4px;padding:6px 10px 0;border-bottom:1px solid #263041">
+          <label for="t-ord">Orders · 5</label>
+          <label for="t-pos">Open positions · 2</label>
+        </div>
+        <div class="panels sc" style="flex:1;min-height:0;overflow:auto">
+          <div class="pn p-ord">
+            <table class="t">
+              <thead><tr>
+                <th scope="col" style="width:12%;text-align:left">TIME</th>
+                <th scope="col" style="text-align:left">SYMBOL</th>
+                <th scope="col" style="text-align:left">SIDE</th>
+                <th scope="col" style="text-align:left">TYPE</th>
+                <th scope="col" style="text-align:right">QTY</th>
+                <th scope="col" style="text-align:right">PRICE</th>
+                <th scope="col" style="text-align:left">STATUS</th>
+                <th scope="col" style="text-align:right"><br></th>
+              </tr></thead>
+              <tbody>
+                <tr><td style="text-align:left;color:#8b98a9">14:32:41</td><td style="text-align:left">ABCD</td><td style="text-align:left;color:#3fb97f">BUY</td><td style="text-align:left">LMT</td><td style="text-align:right">200</td><td style="text-align:right">5.64</td><td style="text-align:left;color:#e3b341">Working</td><td style="text-align:right"><button type="button" style="height:28px;padding:0 12px;border-radius:6px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:12px">Cancel</button></td></tr>
+                <tr><td style="text-align:left;color:#8b98a9">14:31:55</td><td style="text-align:left">ABCD</td><td style="text-align:left;color:#f0646e">SELL</td><td style="text-align:left">TRAIL STP</td><td style="text-align:right">400</td><td style="text-align:right">5.55</td><td style="text-align:left;color:#e3b341">Working · trails 0.15</td><td style="text-align:right"><button type="button" style="height:28px;padding:0 12px;border-radius:6px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:12px">Cancel</button></td></tr>
+                <tr><td style="text-align:left;color:#8b98a9">14:31:55</td><td style="text-align:left">ABCD</td><td style="text-align:left;color:#f0646e">SELL</td><td style="text-align:left">LMT · TARGET</td><td style="text-align:right">400</td><td style="text-align:right">5.94</td><td style="text-align:left;color:#e3b341">Working · take profit</td><td style="text-align:right"><button type="button" style="height:28px;padding:0 12px;border-radius:6px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:12px">Cancel</button></td></tr>
+                <tr><td style="text-align:left;color:#8b98a9">14:30:12</td><td style="text-align:left">WXYZ</td><td style="text-align:left;color:#f0646e">SELL</td><td style="text-align:left">MKT</td><td style="text-align:right">200</td><td style="text-align:right">12.40</td><td style="text-align:left;color:#3fb97f">Filled</td><td style="text-align:right"><br></td></tr>
+                <tr><td style="text-align:left;color:#8b98a9">14:28:03</td><td style="text-align:left">ABCD</td><td style="text-align:left;color:#3fb97f">BUY</td><td style="text-align:left">MKT</td><td style="text-align:right">400</td><td style="text-align:right">5.50</td><td style="text-align:left;color:#3fb97f">Filled</td><td style="text-align:right"><br></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="pn p-pos">
+            <table class="t">
+              <thead><tr>
+                <th scope="col" style="width:10%;text-align:left">SYMBOL</th>
+                <th scope="col" style="width:7%;text-align:left">SIDE</th>
+                <th scope="col" style="width:7%;text-align:right">QTY</th>
+                <th scope="col" style="width:8%;text-align:right">AVG</th>
+                <th scope="col" style="width:8%;text-align:right">LAST</th>
+                <th scope="col" style="width:12%;text-align:right">UNREALIZED</th>
+                <th scope="col" style="width:8%;text-align:right">%</th>
+                <th scope="col" style="width:9%;text-align:right">TRAIL STOP</th>
+                <th scope="col" style="width:9%;text-align:right">TARGET</th>
+                <th scope="col" style="width:13%;text-align:right">AT STOP</th>
+                <th scope="col" style="width:9%;text-align:right"><br></th>
+              </tr></thead>
+              <tbody>
+                <tr><th scope="row" style="text-align:left;font-family:'Kibernetyk Mono',monospace;font-size:13px;letter-spacing:0;color:#e6edf3;background:transparent;padding:0 12px;border-bottom:1px solid #1f2733;font-weight:400">ABCD</th><td style="text-align:left;color:#3fb97f">LONG</td><td style="text-align:right">400</td><td style="text-align:right">5.50</td><td style="text-align:right">5.70</td><td style="text-align:right;color:#3fb97f">+$80.00</td><td style="text-align:right;color:#3fb97f">+3.64%</td><td style="text-align:right">5.55</td><td style="text-align:right;color:#7ee2b0">5.94</td><td style="text-align:right;color:#3fb97f">+$20.00 locked</td><td style="text-align:right"><button type="button" style="height:28px;padding:0 12px;border-radius:6px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:12px">Flatten</button></td></tr>
+                <tr><th scope="row" style="text-align:left;font-family:'Kibernetyk Mono',monospace;font-size:13px;letter-spacing:0;color:#e6edf3;background:transparent;padding:0 12px;border-bottom:0;font-weight:400">WXYZ</th><td style="text-align:left;color:#f0646e">SHORT</td><td style="text-align:right">200</td><td style="text-align:right">12.40</td><td style="text-align:right">12.31</td><td style="text-align:right;color:#3fb97f">+$18.00</td><td style="text-align:right;color:#3fb97f">+0.73%</td><td style="text-align:right">12.55</td><td style="text-align:right;color:#7ee2b0">12.05</td><td style="text-align:right;color:#f0646e">−$30.00 risk</td><td style="text-align:right"><button type="button" style="height:28px;padding:0 12px;border-radius:6px;border:1px solid #263041;background:#1b232d;color:#e6edf3;font-size:12px">Flatten</button></td></tr>
+              </tbody>
+              <tfoot><tr><td style="text-align:left;color:#8b98a9">Total</td><td><br></td><td><br></td><td><br></td><td><br></td><td style="text-align:right;color:#3fb97f">+$98.00</td><td><br></td><td><br></td><td><br></td><td><br></td><td><br></td></tr></tfoot>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1920,"height":1150}}'>
+class Component extends DCLogic {
+  constructor(...a) { super(...a); this.state = { sort: 'rank', armed: null, draft: null, drag: null, msg: '', pend: { pstop: false, ptp: false }, pos: { side: 'buy', qty: 400, entry: 5.50, stop: 5.55, tp: 5.94 } }; }
+  r2(x) { return Math.round(x * 100) / 100; }
+  flash(m) { this.setState({ msg: m }); setTimeout(() => { if (this.state.msg === m) this.setState({ msg: '' }); }, 5000); }
+  setPrice(id, v, alone, pl, ph) {
+    const st = this.state, R = ph - pl, lo = pl + 0.03 * R, hi = ph - 0.07 * R, LAST = 5.70, T = 0.01;
+    v = this.r2(Math.min(hi, Math.max(lo, v)));
+    if (id === 'pstop' || id === 'ptp') {
+      const p = st.pos, long = p.side === 'buy';
+      if (id === 'pstop') v = long ? Math.min(v, this.r2(LAST - T)) : Math.max(v, this.r2(LAST + T));
+      else v = long ? Math.max(v, this.r2(LAST + T)) : Math.min(v, this.r2(LAST - T));
+      this.setState({ pos: { ...p, [id === 'pstop' ? 'stop' : 'tp']: v } });
+      return;
+    }
+    const d = st.draft; if (!d) return; const long = d.side === 'buy';
+    if (id === 'entry') {
+      const so = d.stop - d.entry, to = d.tp - d.entry;
+      if (alone) {
+        const a = long ? d.stop + T : d.tp + T, b = long ? d.tp - T : d.stop - T;
+        this.setState({ draft: { ...d, entry: this.r2(Math.min(b, Math.max(a, v))) } });
+      } else {
+        const e = Math.min(hi - Math.max(so, to, 0), Math.max(lo - Math.min(so, to, 0), v));
+        this.setState({ draft: { ...d, entry: this.r2(e), stop: this.r2(e + so), tp: this.r2(e + to) } });
+      }
+    } else if (id === 'stop') {
+      this.setState({ draft: { ...d, stop: long ? Math.min(v, this.r2(d.entry - T)) : Math.max(v, this.r2(d.entry + T)) } });
+    } else if (id === 'tp') {
+      this.setState({ draft: { ...d, tp: long ? Math.max(v, this.r2(d.entry + T)) : Math.min(v, this.r2(d.entry - T)) } });
+    }
+  }
+  sendModify(id) {
+    const name = id === 'pstop' ? 'Stop' : 'Target', val = (id === 'pstop' ? this.state.pos.stop : this.state.pos.tp).toFixed(2);
+    this.setState({ pend: { ...this.state.pend, [id]: true }, msg: name + ' moved to ' + val + '. Modify sent, waiting for TWS...' });
+    setTimeout(() => { this.setState({ pend: { ...this.state.pend, [id]: false } }); this.flash(name + ' confirmed at ' + (id === 'pstop' ? this.state.pos.stop : this.state.pos.tp).toFixed(2) + '.'); }, 900);
+  }
+  renderVals() {
+    const fmt = (n) => n.toLocaleString('en-US');
+    const green = '#3fb97f', red = '#f0646e';
+    const rngOf = (seed) => { let t = seed >>> 0; return () => { t += 0x6D2B79F5; let r = Math.imul(t ^ t >>> 15, 1 | t); r ^= r + Math.imul(r ^ r >>> 7, 61 | r); return ((r ^ r >>> 14) >>> 0) / 4294967296; }; };
+    const ema = (v, n) => { const k = 2 / (n + 1); const o = [v[0]]; for (let i = 1; i < v.length; i++) o.push(v[i] * k + o[i - 1] * (1 - k)); return o; };
+    const f1 = (n) => n.toFixed(1);
+
+    const st0 = this.state, pos = st0.pos, RISK = 50, MAXQ = 1000;
+    const money = (v) => (v >= 0 ? '+$' : '−$') + Math.abs(v).toFixed(2);
+    const ticket = (o, pl, ph) => {
+      const st = this.state, key = o.key, R = ph - pl;
+      const topOf = (p) => (82 * (1 - (p - pl) / R)).toFixed(2);
+      const priceAt = (e) => { const r = e.currentTarget.getBoundingClientRect(); return pl + (82 - (e.clientY - r.top) / r.height * 100) / 82 * R; };
+      const out = {
+        cur: st.armed ? 'crosshair' : 'default', hintShow: st.armed ? 'inline' : 'none',
+        msgShow: st.msg ? 'block' : 'none',
+        click: (e) => {
+          if (!st.armed || this.state.draft) return; const side = this.state.armed; if (!side) return;
+          const long = side === 'buy', ent = this.r2(priceAt(e)), d = Math.max(0.08, this.r2(0.1 * R)), sg = long ? 1 : -1;
+          const lo = pl + 0.03 * R, hi = ph - 0.07 * R, cl = (v) => this.r2(Math.min(hi, Math.max(lo, v)));
+          const en = cl(ent);
+          this.setState({ armed: null, draft: { key, side, entry: en, stop: cl(en - sg * d), tp: cl(en + sg * 2 * d) }, msg: '' });
+        },
+        move: (e) => { const dg = this.state.drag; if (!dg || dg.key !== key) return; this.setPrice(dg.id, priceAt(e), e.shiftKey, dg.pl, dg.ph); },
+        up: () => { const dg = this.state.drag; if (!dg || dg.key !== key) return; this.setState({ drag: null }); if (dg.id === 'pstop' || dg.id === 'ptp') this.sendModify(dg.id); }
+      };
+      const empty = { show: 'none', top: '0', line: 'none', col: '#8b98a9', label: '', pill: '', aria: '', down: () => {}, key: () => {} };
+      const mk = (id, price, col, line, label, aria, enabled) => ({
+        show: 'block', top: topOf(price), line, col, label, pill: price.toFixed(2), aria,
+        down: (e) => { if (!enabled) return; e.preventDefault(); this.setState({ drag: { key, id, pl, ph } }); },
+        key: (e) => {
+          if (!enabled || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return; e.preventDefault();
+          const cur = id === 'pstop' ? this.state.pos.stop : id === 'ptp' ? this.state.pos.tp : this.state.draft[id];
+          this.setPrice(id, cur + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 5 : 1) * 0.01, false, pl, ph);
+          if (id === 'pstop' || id === 'ptp') this.sendModify(id);
+        }
+      });
+      let s1 = empty, s2 = empty, s3 = empty, s4 = empty, s5 = empty;
+      if (o.lines) {
+        const dir = pos.side === 'buy' ? 1 : -1;
+        const pd = (k) => st.pend[k] ? ' · sending…' : '';
+        const ls = (k) => st.pend[k] ? '1px dotted' : '1px solid';
+        s1 = mk('pstop', pos.stop, '#f0883e', ls('pstop') + ' #f0883e', 'STOP ' + pos.stop.toFixed(2) + ' · ' + money((pos.stop - pos.entry) * pos.qty * dir) + pd('pstop'), 'Position stop, ' + pos.stop.toFixed(2) + '. Up or Down arrow moves it.', true);
+        s2 = mk('ptp', pos.tp, '#7ee2b0', ls('ptp') + ' #7ee2b0', 'TARGET ' + pos.tp.toFixed(2) + ' · ' + money((pos.tp - pos.entry) * pos.qty * dir) + pd('ptp'), 'Position target, ' + pos.tp.toFixed(2) + '. Up or Down arrow moves it.', true);
+      }
+      const d = st.draft;
+      if (d && d.key === key) {
+        const dir = d.side === 'buy' ? 1 : -1, risk = Math.abs(d.entry - d.stop), qty = Math.max(1, Math.floor(RISK / Math.max(risk, 0.01)));
+        const big = qty > MAXQ, rr = Math.abs(d.tp - d.entry) / Math.max(risk, 0.01);
+        s3 = mk('entry', d.entry, '#6cb6ff', '1px dashed #6cb6ff', d.side.toUpperCase() + ' ' + qty.toLocaleString('en-US') + ' @ ' + d.entry.toFixed(2), 'Entry ' + d.entry.toFixed(2) + '. Up or Down arrow moves the whole bracket.', true);
+        const green = d.side === 'buy';
+        Object.assign(s3, {
+          chipTop: Math.min(70, Math.max(20, parseFloat(s3.top))).toFixed(2),
+          sub: big ? 'too large, widen stop' : 'risk $' + RISK + ' · ' + rr.toFixed(1) + 'R', subCol: big ? '#ff9aa2' : '#8b98a9',
+          okLabel: 'Confirm ' + d.side, okCol: green ? '#7ee2b0' : '#ff9aa2', okBg: green ? 'rgba(63,185,127,0.18)' : 'rgba(240,100,110,0.16)',
+          okDis: big, okOp: big ? '0.4' : '1',
+          ok: () => {
+            const q = this.state.draft; if (!q || big) return;
+            this.setState({ pos: { side: q.side, qty, entry: q.entry, stop: q.stop, tp: q.tp }, draft: null, armed: null, pend: { pstop: false, ptp: false } });
+            this.flash('Bracket sent and filled: ' + q.side + ' ' + qty.toLocaleString('en-US') + ' @ ' + q.entry.toFixed(2) + ', stop ' + q.stop.toFixed(2) + ', target ' + q.tp.toFixed(2) + '.');
+          },
+          cancel: () => this.setState({ draft: null, armed: null })
+        });
+        s4 = mk('stop', d.stop, '#f0883e', '1px dashed #f0883e', 'STOP ' + d.stop.toFixed(2) + ' · ' + money((d.stop - d.entry) * qty * dir), 'Draft stop, ' + d.stop.toFixed(2), true);
+        s5 = mk('tp', d.tp, '#7ee2b0', '1px dashed #7ee2b0', 'TARGET ' + d.tp.toFixed(2) + ' · ' + money((d.tp - d.entry) * qty * dir) + ' · ' + rr.toFixed(1) + 'R', 'Draft target, ' + d.tp.toFixed(2), true);
+      }
+      [s1, s2, s3, s4, s5].forEach((x, i) => Object.keys(x).forEach(k => { out['s' + (i + 1) + '_' + k] = x[k]; }));
+      ['chipTop', 'sub', 'subCol', 'okLabel', 'okCol', 'okBg', 'okDis', 'okOp', 'ok', 'cancel'].forEach(k => { if (out['s3_' + k] === undefined) out['s3_' + k] = k === 'okDis' ? true : (typeof k === 'string' && ['ok', 'cancel'].includes(k) ? () => {} : ''); });
+      return out;
+    };
+    const chart = (o) => {
+      const r = rngOf(o.seed); let p = 0; const cs = [];
+      for (let i = 0; i < o.n; i++) {
+        const op = p, cl = op + (r() - 0.48) * o.vol + o.drift;
+        const hi = Math.max(op, cl) + r() * o.vol * 0.5, lo = Math.min(op, cl) - r() * o.vol * 0.5;
+        cs.push({ o: op, h: hi, l: lo, c: cl, v: 0.25 + r() * 0.6 + (r() > 0.93 ? 0.6 : 0) });
+        p = cl;
+      }
+      const sh = 5.70 - cs[cs.length - 1].c;
+      cs.forEach(c => { c.o += sh; c.h += sh; c.l += sh; c.c += sh; });
+      const closes = cs.map(c => c.c);
+      const e9 = ema(closes, 9), e20 = ema(closes, 20);
+      let cv = 0, cpv = 0; const vw = cs.map(c => { cv += c.v; cpv += (c.h + c.l + c.c) / 3 * c.v; return cpv / cv; });
+      const extra = o.lines ? [5.40, 6.05] : [];
+      const lo = Math.min(...cs.map(c => c.l), ...extra), hi = Math.max(...cs.map(c => c.h), ...extra);
+      const pad = (hi - lo) * 0.08, pl = lo - pad, ph = hi + pad;
+      const W = o.W, H = o.H, Hp = H * 0.82, step = W / o.n, bw = step * 0.6;
+      const y = (pr) => Hp - (pr - pl) / (ph - pl) * Hp;
+      const line = (arr) => arr.map((v, i) => (i ? 'L' : 'M') + f1((i + 0.5) * step) + ' ' + f1(y(v))).join('');
+      let wu = '', wd = '', bu = '', bd = '', vu = '', vd = '';
+      cs.forEach((c, i) => {
+        const xc = (i + 0.5) * step, x0 = xc - bw / 2, x1 = xc + bw / 2;
+        const yt = y(Math.max(c.o, c.c)), yb = Math.max(y(Math.min(c.o, c.c)), yt + 1);
+        const wick = 'M' + f1(xc) + ' ' + f1(y(c.h)) + 'V' + f1(y(c.l));
+        const body = 'M' + f1(x0) + ' ' + f1(yt) + 'H' + f1(x1) + 'V' + f1(yb) + 'H' + f1(x0) + 'Z';
+        const vh = c.v * H * 0.14, vol = 'M' + f1(x0) + ' ' + f1(H) + 'V' + f1(H - vh) + 'H' + f1(x1) + 'V' + f1(H) + 'Z';
+        if (c.c >= c.o) { wu += wick; bu += body; vu += vol; } else { wd += wick; bd += body; vd += vol; }
+      });
+      let grid = ''; for (let k = 1; k <= 4; k++) grid += 'M0 ' + f1(Hp * k / 5) + 'H' + W;
+      const price = (k) => (ph - (ph - pl) * (k / 5)).toFixed(2);
+      const hl = (pr) => 'M0 ' + f1(y(pr)) + 'H' + W;
+      const show = (b) => b ? 'inline' : 'none';
+      return {
+        title: o.title, aria: o.aria, vb: '0 0 ' + W + ' ' + H, grid, volUp: vu, volDn: vd,
+        avg: o.lines ? hl(pos.entry) : '', avgTxt: pos.entry.toFixed(2),
+        wickUp: wu, wickDn: wd, bodyUp: bu, bodyDn: bd,
+        vwap: o.vwap ? line(vw) : '', ema20: line(e20), ema9: o.ema9 ? line(e9) : '',
+        p1: price(1), p2: price(2), p3: price(3), p4: price(4), lastTop: (y(5.70) / H * 100).toFixed(1),
+        t1: o.t[0], t2: o.t[1], t3: o.t[2], t4: o.t[3],
+        d9: show(o.ema9), d20: 'inline', dv: show(o.vwap), dl: show(o.lines),
+        ...ticket(o, pl, ph)
+      };
+    };
+
+    const charts = [
+      chart({ key: 'm1', title: '1m', aria: '1 minute candlestick chart', seed: 11, n: 90, W: 580, H: 196, vol: 0.05, drift: 0.002, ema9: true, vwap: true, lines: true, t: ['13:15', '13:45', '14:15', '14:45'] }),
+      chart({ key: 'm5', title: '5m', aria: '5 minute candlestick chart', seed: 23, n: 48, W: 279, H: 196, vol: 0.09, drift: 0.004, ema9: true, vwap: true, lines: true, t: ['10:00', '11:30', '13:00', '14:30'] }),
+      chart({ key: 'd1', title: '1D', aria: 'Daily candlestick chart', seed: 7, n: 60, W: 279, H: 196, vol: 0.35, drift: 0.01, ema9: false, vwap: false, lines: false, t: ['Oct 1', 'Oct 22', 'Nov 12', 'Dec 3'] })
+    ];
+    const c10 = chart({ key: 's10', title: '10s', aria: '10 second candlestick chart', seed: 31, n: 100, W: 580, H: 396, vol: 0.02, drift: 0.0008, ema9: true, vwap: true, lines: true, t: ['14:15', '14:20', '14:25', '14:30'] });
+
+    // ---- depth (unchanged data) ----
+    const palette = ['#1d4b57', '#3a3568', '#5b4a1d', '#2a4d3c', '#5a2f4a', '#2f4766'];
+    const bidRows = [[5.69,1200,'NSDQ'],[5.69,600,'IEX'],[5.69,400,'EDGX'],[5.68,231,'MEMX'],[5.68,900,'ARCA'],[5.67,1500,'BATS'],[5.66,800,'IEX'],[5.65,2000,'ARCA']];
+    const askRows = [[5.71,145,'IEX'],[5.71,100,'DRCTEDGE'],[5.71,400,'NSDQ'],[5.72,700,'NSDQ'],[5.72,300,'MEMX'],[5.73,2000,'ARCA'],[5.74,450,'EDGX'],[5.74,600,'BATS']];
+    const hid = { price: 5.71, exch: 'IEX', refills: 6, executed: 1280 };
+    const build = (rows, offset, flag) => {
+      const order = []; rows.forEach(r => { if (!order.includes(r[0])) order.push(r[0]); });
+      return rows.map(r => { const hit = !!flag && r[0] === flag.price && r[2] === flag.exch;
+        return { price: r[0].toFixed(2), size: fmt(r[1]), exch: r[2], bg: palette[(order.indexOf(r[0]) + offset) % palette.length], hidden: hit, ring: hit ? '2px solid #e3b341' : 'none' }; });
+    };
+    const levels = (rows) => { const m = new Map(); rows.forEach(r => m.set(r[0], (m.get(r[0]) || 0) + r[1])); return [...m.entries()]; };
+    const bl = levels(bidRows), al = levels(askRows);
+    const top = (l) => l.slice(0, 5).reduce((s, x) => s + x[1], 0);
+    const bt = top(bl), at = top(al), imb = (bt - at) / (bt + at);
+    const dl = (label, v) => ({ label, value: (v >= 0 ? '+' : '−') + (Math.abs(v) >= 1000 ? (Math.abs(v) / 1000).toFixed(1) + 'K' : String(Math.abs(v))), color: v >= 0 ? green : red });
+    const bid = bl[0][0], ask = al[0][0], sp = ask - bid;
+
+    // ---- time & sales: newest first, no timestamps, long enough to scroll ----
+    const tr = rngOf(5), sizes = [100, 200, 300, 400, 500, 700, 900, 1200, 1500];
+    const raw = [];
+    for (let i = 0; i < 34; i++) {
+      const u = tr(); const p = u < 0.34 ? 5.71 : u < 0.50 ? 5.70 : u < 0.84 ? 5.69 : u < 0.92 ? 5.72 : 5.68;
+      raw.push([p, sizes[Math.floor(tr() * tr() * sizes.length)]]);
+    }
+    // a few block prints so the highlight is visible near the top of the tape
+    raw[1] = [5.71, 3600]; raw[4] = [5.69, 2200]; raw[8] = [5.71, 2500]; raw[12] = [5.68, 4100]; raw[17] = [5.72, 2000];
+    const tape = raw.map(([p, s]) => {
+      const side = p >= ask ? 'buy' : (p <= bid ? 'sell' : 'mid'), big = s >= 2000;
+      const col = side === 'buy' ? green : (side === 'sell' ? red : '#8b98a9');
+      const tint = side === 'buy' ? 'rgba(63,185,127,0.30)' : (side === 'sell' ? 'rgba(240,100,110,0.30)' : 'rgba(139,152,169,0.20)');
+      return { price: p.toFixed(2), size: fmt(s), color: big ? '#ffffff' : col,
+        bg: big ? tint : 'transparent', ring: big ? 'inset 0 0 0 1px ' + col : 'none',
+        h: big ? '34px' : '26px', fs: big ? '18px' : '13px' };
+    });
+
+    // ---- scanner: one merged list, sortable ----
+    // [symbol, chg%, rvol, squeeze, intel, float (M sh), market cap (M $)]
+    const rows = [
+      ['ABCD', 7.95, 6.2, 74, 'FDA', 18.4, 104], ['NRVX', 31.2, 14.8, 88, 'OFFER', 6.1, 38], ['KLMP', 18.4, 9.1, 62, 'CLIN', 22.7, 210],
+      ['QZTA', 12.7, 4.4, 41, '8-K', 41.2, 380], ['BRIO', 9.8, 7.3, 79, 'PR', 9.8, 52], ['TXON', 9.1, 3.2, 35, '', 120, 1400],
+      ['HLXR', 8.6, 5.5, 68, 'MERGER', 14.2, 96], ['VNTA', 7.4, 2.9, 22, 'EARN', 210, 3100], ['OPTI', 6.9, 8.0, 83, 'OFFER', 4.3, 19],
+      ['MDRA', 6.2, 3.8, 57, 'FDA', 31, 260], ['ZNTH', 5.8, 2.1, 18, '', 88, 640], ['PLXE', 5.5, 6.7, 71, 'UPLIST', 7.7, 41],
+      ['GRVT', 5.1, 2.6, 29, '8-K', 56, 410], ['AMBR', 4.9, 4.0, 44, '', 19, 120], ['CRYL', 4.6, 3.3, 38, 'CLIN', 27, 175],
+      ['WNDR', 4.2, 5.2, 66, 'PR', 11, 63], ['FLUX', 3.9, 2.4, 25, '', 140, 1900], ['KRNL', 3.7, 3.1, 33, 'HALT', 8.2, 47],
+      ['SPRY', 3.5, 7.8, 77, 'RSPLIT', 3.1, 12], ['LMNR', 3.3, 2.2, 20, '', 72, 560], ['BOLT', 3.1, 3.5, 46, 'EARN', 33, 240],
+      ['VRTX2', 2.9, 2.0, 15, '', 95, 880], ['DYNA', 2.7, 4.6, 52, 'PR', 15, 78], ['ECHO', 2.5, 2.8, 31, '', 48, 330]
+    ].map((r, i) => ({ rank: i + 1, sym: r[0], chg: r[1], rvol: r[2], sqz: r[3], intel: r[4], flt: r[5], cap: r[6] }));
+    rows.forEach(r => { if (r.sym === 'VRTX2') r.sym = 'VRTN'; });
+    const key = this.state.sort;
+    const asc = key === 'rank' || key === 'sym';
+    const sorted = rows.slice().sort((a, b) => { const x = a[key], y = b[key]; const c = typeof x === 'string' ? x.localeCompare(y) : x - y; return asc ? c : -c; });
+    const bad = ['OFFER', 'RSPLIT'];
+    const mon = (v) => v >= 1000 ? (v / 1000).toFixed(1) + 'B' : (v >= 100 ? Math.round(v) : v.toFixed(1)) + 'M';
+    const scan = sorted.map(r => {
+      const none = r.intel === '', neg = bad.includes(r.intel), halt = r.intel === 'HALT';
+      return {
+        rank: r.rank, sym: r.sym, chg: '+' + r.chg.toFixed(1) + '%', rvol: r.rvol.toFixed(1) + '×', sqz: String(r.sqz),
+        sqzColor: r.sqz >= 70 ? '#e3b341' : '#e6edf3',
+        intel: none ? '—' : r.intel,
+        intelColor: none ? '#8b98a9' : (halt ? '#e3b341' : (neg ? '#ff9aa2' : '#6cb6ff')),
+        intelBg: none ? 'transparent' : (halt ? 'rgba(227,179,65,0.16)' : (neg ? 'rgba(240,100,110,0.16)' : 'rgba(108,182,255,0.14)')),
+        flt: mon(r.flt), cap: mon(r.cap),
+        rowBg: r.sym === 'ABCD' ? 'rgba(108,182,255,0.12)' : 'transparent'
+      };
+    });
+    const arrow = (k) => key === k ? (asc ? ' ▲' : ' ▼') : '';
+    const set = (k) => () => this.setState({ sort: k });
+
+    return {
+      armBuy: () => this.setState({ armed: 'buy', draft: null, msg: '' }), armSell: () => this.setState({ armed: 'sell', draft: null, msg: '' }),
+      cancelAll: () => this.setState({ armed: null, draft: null, drag: null }),
+      buyBg: this.state.armed === 'buy' ? 'rgba(63,185,127,0.28)' : '#1b232d', sellBg: this.state.armed === 'sell' ? 'rgba(240,100,110,0.28)' : '#1b232d',
+      armText: this.state.armed ? 'Click a price on any chart to set the ' + this.state.armed.toUpperCase() + ' entry' : '', msg: this.state.msg,
+      charts, c10, bids: build(bidRows, 0, null), asks: build(askRows, 3, hid), tape, scan,
+      ar: { rank: arrow('rank'), sym: arrow('sym'), chg: arrow('chg'), rvol: arrow('rvol'), sqz: arrow('sqz'), flt: arrow('flt'), cap: arrow('cap') },
+      sortRank: set('rank'), sortSym: set('sym'), sortChg: set('chg'), sortRvol: set('rvol'), sortSqz: set('sqz'), sortFloat: set('flt'), sortCap: set('cap'),
+      deltas: [dl('10s', 850), dl('1m', 4200), dl('5m', -1300)],
+      imbText: '+' + Math.round(imb * 100) + '%', imbWidth: Math.min(Math.abs(imb) / 0.6, 1) * 50,
+      bestBid: bid.toFixed(2) + ' × ' + fmt(bl[0][1]), bestAsk: ask.toFixed(2) + ' × ' + fmt(al[0][1]),
+      spread: sp.toFixed(2) + ' · ' + (sp / ((bid + ask) / 2) * 100).toFixed(2) + '%',
+      hiddenText: 'Possible hidden seller · ' + hid.exch + ' @ ' + hid.price.toFixed(2) + ' · ' + hid.refills + ' refills, ' + fmt(hid.executed) + ' sh executed'
+    };
+  }
+}
+</script>
+</body>
+</html>
