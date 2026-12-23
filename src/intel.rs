@@ -330,6 +330,8 @@ mod tests {
             score: 1.0,
             scans: vec![0],
             quote: ScanQuote { last: 2.0, close: 1.0, volume: 1000.0, avg_volume: 100.0, shortable: 100_000.0, shortable_known: true },
+            vol_rate: None,
+            rate_rel: None,
         };
         let tag = |t: &str, tone, age| Tag { text: t.into(), tone, age_days: age };
         let w = SqzWeights::default();

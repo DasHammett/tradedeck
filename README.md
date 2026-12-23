@@ -141,3 +141,22 @@ Short interest is FINRA's twice-monthly report (published about 7 business days 
 
 - Price axis: drag the right-hand price scale up/down to stretch or squeeze the price range (autoscale turns off, an "auto" chip appears). With manual scale on, dragging the chart vertically also moves the price range. Double-click the axis or click "auto" to go back to autoscale.
 - Scanner columns: drag the edge between column titles to resize; widths are saved in `layout.json`.
+
+## Scanner list size and ranking
+
+The five IBKR scans are merged as before, then:
+- the best 30 candidates get live quotes (these are the only ones that use market-data lines);
+- **volume per minute** (last 90 s, from the volume ticks) is added to the score, relative to the stock's normal per-minute volume;
+- rows whose dollar volume per minute is below a minimum are hidden (they stay hidden only once a rate is known, so new rows are not dropped during their first ~20 s);
+- rows already on the list get a small bonus so the list does not flicker;
+- only the top N (default 10, max 20) are shown.
+
+Settings > "Scanner list": rows shown, volume/min weight, minimum dollars per minute. Hover a row to see its volume per minute.
+
+## Bursts
+
+A detector watches the live price and volume of every streamed scanner symbol (the "pool", default 60) and lists a stock in the **BURSTS** panel (top of the left column) the moment it moves much faster than usual: at least `move %` in the last 60 s, at least `x typical` times its own usual 60 s move, volume of at least `volume x` its normal per-minute volume, and minimum shares and dollars so a single print cannot trigger it. Defaults: 1.5 %, 2.5x, 3x, 3,000 shares, $5,000, price $1 to $20, float under 20 million. A symbol cannot fire again for 90 s. All values are in Settings > Bursts.
+
+Each burst is written to the Log tab with the numbers behind it and how long the stock had been on a scan list ("not on any scan list" means the detector found it before IBKR's scans did). The Log also records `SCAN <symbol> first listed in <scan>` the first time a symbol shows up in a scan, so you can compare the two after a session. Click a burst row to load the symbol.
+
+Notes: the pool uses one market-data line per symbol (60 by default, plus the chart symbol's lines); check your account's limit in TWS (Account > Management). `rows per scan` now defaults to 50 (IBKR's maximum); an existing config.json keeps its old value until you change it in Settings.

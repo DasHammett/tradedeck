@@ -213,3 +213,9 @@ Pan/zoom, Level and Trend annotations (`src/chart.rs`, `annotations.json`), tick
 
 ## Round 3
 Symbol box removed from banner; amber ticker badge (centered via BADGE_DY in chart.rs); price-axis drag (ChartView.manual); scanner columns resizable (Layout.scan_cols, manual row layout in `scanner()`).
+
+## Round 4
+Scanner capped (scan_show, default 10, max 20), volume-per-minute term and dollar-volume gate in the ranking (`scan.rs`, `Tuning`), stickiness bonus. Watch 30, enrich 20. Next: VWAP (tick 233) only as a label for setups; setup chips; HOD break / gap and go from quotes.
+
+## Round 5: bursts
+`src/burst.rs` (detector, tested), Bursts panel, pool of 60 streamed symbols with per-symbol subscribe/unsubscribe and staggered starts, lag log. Next: micro-pullback label (needs 10 s bars from ticks), second scanner with strategy labels (EMA bounce, VWAP breakout, HOD break), optional sound. Sim feed now produces a burst every ~55 s (first at ~50 s).

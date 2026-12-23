@@ -64,6 +64,10 @@ pub struct App {
     scanner: crate::scan::Scanner,
     scan_view: Vec<crate::scan::Merged>,
     scan_watched: Vec<String>,
+    detector: crate::burst::Detector,
+    /// Detected bursts, newest first.
+    bursts: Vec<crate::burst::Burst>,
+    last_refresh: f64,
     /// Letters typed while the mouse is over a chart (a ticker being entered).
     typing: String,
     chart_hover: bool,
@@ -145,6 +149,9 @@ impl App {
             scanner: Default::default(),
             scan_view: vec![],
             scan_watched: vec![],
+            detector: Default::default(),
+            bursts: vec![],
+            last_refresh: 0.0,
             typing: String::new(),
             chart_hover: false,
             scan_on: [true; 5],
@@ -208,17 +215,64 @@ impl App {
         }
     }
 
+    fn float_of(&self, symbol: &str) -> Option<f64> {
+        let key = crate::enrich::norm_symbol(symbol);
+        self.float_over.get(&key).copied().or_else(|| self.intel.get(symbol).and_then(|s| s.shares_out))
+    }
+
+    /// Feeds one quote to the burst detector and records / logs a burst when it fires.
+    fn detect_burst(&mut self, symbol: &str) {
+        if !self.cfg.burst.enabled {
+            return;
+        }
+        let Some(q) = self.scanner.quote(symbol) else { return };
+        let now = crate::burst::now_secs();
+        self.detector.push(symbol, now, q.last, q.volume);
+        let float = self.float_of(symbol);
+        let params = self.cfg.burst.clone();
+        if let Some(b) = self.detector.check(symbol, now, q.avg_volume, float, &params) {
+            let listed = match self.scanner.first_seen(symbol) {
+                Some(t) if now - t >= 1.0 => format!("on a scan list for {:.0} s", now - t),
+                Some(_) => "just listed".to_string(),
+                None => "not on any scan list".to_string(),
+            };
+            let line = format!(
+                "BURST {}  {:+.1}% in 60 s to {}  volume {} ({:.1}x normal, ${})  {}  [{listed}]",
+                b.symbol,
+                b.move_pct,
+                fmt_price(b.price),
+                compact(b.vol60),
+                b.vol_ratio,
+                compact(b.dollars()),
+                b.move_ratio.map(|r| format!("move {r:.1}x typical")).unwrap_or_else(|| "typical move unknown".into()),
+            );
+            self.log(&line);
+            self.bursts.insert(0, b);
+            self.bursts.truncate(40);
+        }
+        if self.detector.tracked() > 200 {
+            self.detector.prune(now);
+        }
+    }
+
     /// Rebuild the merged scanner list and tell the broker which symbols need live quotes.
     fn refresh_scan(&mut self) {
-        self.scan_view = self.scanner.merged(&self.cfg.scan_weights);
+        let tuning = crate::scan::Tuning { vol_weight: self.cfg.scan_vol_weight, min_dollar_per_min: self.cfg.scan_min_dollar_min, sticky: self.scan_view.iter().map(|m| m.symbol.clone()).collect() };
+        let all = self.scanner.merged(&self.cfg.scan_weights, &tuning);
         let on = self.scan_on;
-        self.scan_view.retain(|m| m.scans.iter().any(|&k| on[k]));
+        // The best `scan_pool` candidates get live quotes (that is where the volume rate and the burst
+        // detector get their data); only the top `scan_show` of them are listed.
+        let mut cand: Vec<crate::scan::Merged> = all.into_iter().filter(|m| m.scans.iter().any(|&k| on[k])).collect();
+        let pool = (self.cfg.scan_pool as usize).clamp(20, 80);
+        let ranked: Vec<String> = cand.iter().take(pool).map(|m| m.symbol.clone()).collect();
+        let mut top = ranked.clone();
+        cand.truncate(self.cfg.scan_show.clamp(5, 20) as usize);
+        self.scan_view = cand;
         self.scan_info = self
             .scan_view
             .iter()
             .map(|m| crate::intel::row_info(m, self.intel.get(&m.symbol), self.short.get(&crate::enrich::norm_symbol(&m.symbol)), self.float_over.get(&crate::enrich::norm_symbol(&m.symbol)).copied(), &self.cfg.sqz))
             .collect();
-        let mut top: Vec<String> = self.scan_view.iter().take(WATCH_TOP).map(|m| m.symbol.clone()).collect();
         top.sort();
         if top != self.scan_watched {
             self.scan_watched = top.clone();
@@ -226,8 +280,8 @@ impl App {
                 let _ = h.commands.send(crate::broker::Command::WatchScan(top));
             }
         }
-        // SEC data for the whole visible list, in ranking order
-        let wanted: Vec<String> = self.scan_view.iter().take(ENRICH_TOP).map(|m| m.symbol.clone()).collect();
+        // SEC data for the whole pool (the burst detector needs the float), in ranking order
+        let wanted: Vec<String> = ranked.into_iter().take(ENRICH_TOP).collect();
         if wanted != self.enrich_watched {
             self.enrich_watched = wanted.clone();
             if let Some(e) = &self.enricher {
@@ -399,12 +453,21 @@ impl App {
                     self.market.exch_quotes.insert(exch, quote);
                 }
                 BrokerEvent::Scan { kind, rows } => {
-                    self.scanner.set_scan(kind, rows);
+                    let fresh = self.scanner.set_scan(kind, rows);
+                    for (sym, rank) in fresh {
+                        self.log(&format!("SCAN  {sym} first listed in {} (rank {rank})", crate::scan::KINDS[kind].tag));
+                    }
                     self.refresh_scan();
                 }
                 BrokerEvent::ScanQuote { symbol, quote } => {
                     self.scanner.set_quote(&symbol, quote);
-                    self.refresh_scan();
+                    self.detect_burst(&symbol);
+                    // the list is rebuilt at most twice a second, however many ticks arrive
+                    let now = crate::burst::now_secs();
+                    if now - self.last_refresh >= 0.5 {
+                        self.last_refresh = now;
+                        self.refresh_scan();
+                    }
                 }
                 BrokerEvent::ExchQuote { .. } | BrokerEvent::Bars { .. } | BrokerEvent::Trade { .. } | BrokerEvent::Quote { .. } | BrokerEvent::Depth { .. } => {}
             }
@@ -492,8 +555,10 @@ impl eframe::App for App {
                     .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6)))
                     .show_inside(root, |ui| card(ui, |ui| {
                         let counts = self.scanner.counts();
+                        let burst_click = bursts_panel(ui, &self.bursts, &self.cfg.burst, self.scan_watched.len(), self.conn == Conn::On);
+                        ui.add_space(10.0);
                         let o = scanner(ui, &self.scan_view, &self.scan_info, ScanCtx { connected: self.conn == Conn::On, received: self.scanner.received, current: &self.market.symbol, counts, on: &mut self.scan_on, cols: &mut self.layout.scan_cols });
-                        clicked_symbol = o.clicked;
+                        clicked_symbol = o.clicked.or(burst_click);
                         open_filters = o.filters;
                         toggled = o.toggled;
                     }));
@@ -809,6 +874,49 @@ impl App {
                         ui.add(egui::DragValue::new(&mut self.edit.scan_rows).range(5..=50));
                     });
                     ui.end_row();
+                    ui.label("Scanner list");
+                    ui.horizontal(|ui| {
+                        ui.label("rows shown");
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_show).range(5..=20));
+                        ui.label("volume/min weight");
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_vol_weight).range(0.0..=10.0).speed(0.05));
+                        ui.label("min $ per min");
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_min_dollar_min).range(0.0..=1_000_000.0).speed(100.0));
+                    });
+                    ui.end_row();
+                    ui.label("Bursts");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.edit.burst.enabled, "detect");
+                        ui.label("pool");
+                        ui.add(egui::DragValue::new(&mut self.edit.scan_pool).range(20..=80));
+                        ui.label("move %");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.move_pct).range(0.1..=50.0).speed(0.1));
+                        ui.label("× typical");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.move_mult).range(0.0..=20.0).speed(0.1));
+                        ui.label("volume ×");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.vol_mult).range(0.0..=100.0).speed(0.1));
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        ui.label("min shares/60 s");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.min_shares).range(0.0..=1e7).speed(100.0));
+                        ui.label("min $/60 s");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.min_dollars).range(0.0..=1e8).speed(500.0));
+                        ui.label("price");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.price_min).range(0.0..=1000.0).speed(0.1).prefix("$"));
+                        ui.label("to");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.price_max).range(0.0..=10000.0).speed(0.5).prefix("$"));
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        ui.label("max float (0 = any)");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.float_max).range(0.0..=1e10).speed(100_000.0));
+                        ui.label("repeat after (s)");
+                        ui.add(egui::DragValue::new(&mut self.edit.burst.cooldown).range(0.0..=3600.0).speed(1.0));
+                    });
+                    ui.end_row();
                     ui.label("Score weights");
                     ui.horizontal(|ui| {
                         for (k, kind) in crate::scan::KINDS.iter().enumerate() {
@@ -937,9 +1045,82 @@ fn compact(v: f64) -> String {
 }
 
 /// Symbols of the merged scanner list that get live quotes (the rest show scan data only).
-const WATCH_TOP: usize = 15;
 /// Symbols of the scanner list that get SEC data (INTEL, FLOAT, MCAP).
-const ENRICH_TOP: usize = 40;
+const ENRICH_TOP: usize = 60;
+
+/// The bursts list: newest first, the age counts up, the freshest rows glow.
+fn bursts_panel(ui: &mut Ui, bursts: &[crate::burst::Burst], params: &crate::burst::BurstParams, watching: usize, connected: bool) -> Option<String> {
+    let now = crate::burst::now_secs();
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("BURSTS · {}", bursts.len())).font(mono(13.0)).color(AMBER));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if connected {
+                ui.label(RichText::new(format!("watching {watching}")).font(mono(12.0)).color(MUTED));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    if !params.enabled {
+        ui.label(RichText::new("Burst detector is off (Settings).").size(12.0).color(MUTED));
+        return None;
+    }
+    if bursts.is_empty() {
+        let msg = if connected {
+            format!("Waiting for a stock to move {:.1}% in 60 s on {:.0}x volume.", params.move_pct, params.vol_mult)
+        } else {
+            "Connect to TWS to start the detector.".to_string()
+        };
+        ui.label(RichText::new(msg).size(12.0).color(MUTED));
+        return None;
+    }
+    let widths = [44.0, 70.0, 62.0, 66.0, 56.0];
+    egui::ScrollArea::vertical().id_salt("bursts").max_height(6.0 * 28.0).auto_shrink([false, true]).show(ui, |ui| {
+        for b in bursts {
+            let age = (now - b.t).max(0.0);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+            let p = ui.painter_at(rect);
+            if age < 12.0 {
+                p.rect_filled(rect, CornerRadius::same(4), AMBER.gamma_multiply(0.30 * (1.0 - (age / 12.0) as f32)));
+            } else if resp.hovered() {
+                p.rect_filled(rect, CornerRadius::same(4), BLUE.gamma_multiply(0.10));
+            }
+            p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, GRID));
+            let age_txt = if age < 90.0 { format!("{:.0}s", age) } else { format!("{:.0}m", age / 60.0) };
+            let cells: [(String, Color32); 5] = [
+                (age_txt, if age < 12.0 { AMBER } else { MUTED }),
+                (b.symbol.clone(), TEXT),
+                (fmt_price(b.price), TEXT),
+                (format!("{:+.1}%", b.move_pct), GREEN),
+                (format!("{:.0}×", b.vol_ratio), if b.vol_ratio >= 10.0 { AMBER } else { TEXT }),
+            ];
+            let mut x = rect.min.x + 4.0;
+            for (i, (t, c)) in cells.iter().enumerate() {
+                p.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, t, mono(15.0), *c);
+                x += widths[i];
+            }
+            p.text(Pos2::new(rect.max.x - 4.0, rect.center().y), Align2::RIGHT_CENTER, format!("${}", compact(b.dollars())), mono(12.0), MUTED);
+            let tip = format!(
+                "{}  {:+.1}% in the last 60 s\nvolume {} shares (${}), {:.1}x normal\n{}",
+                b.symbol,
+                b.move_pct,
+                compact(b.vol60),
+                compact(b.dollars()),
+                b.vol_ratio,
+                b.move_ratio.map(|r| format!("move is {r:.1}x this stock's typical 60 s move")).unwrap_or_else(|| "typical move not known yet".into()),
+            );
+            let resp = resp.on_hover_text(tip);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                clicked = Some(b.symbol.clone());
+            }
+        }
+    });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    clicked
+}
 
 struct ScanCtx<'a> {
     connected: bool,
@@ -1044,11 +1225,16 @@ fn scanner(ui: &mut Ui, rows: &[crate::scan::Merged], infos: &[crate::intel::Row
             ui.painter().line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(1.0, GRID));
             let q = &m.quote;
             let tip = format!(
-                "{}\nprice {}   volume {}\naverage volume {}\nscans: {}{}{}",
+                "{}\nprice {}   volume {}\naverage volume {}\nvolume per minute {}\nscans: {}{}{}",
                 m.symbol,
                 if q.last > 0.0 { fmt_price(q.last) } else { "-".into() },
                 if q.volume > 0.0 { compact(q.volume) } else { "-".into() },
                 if q.avg_volume > 0.0 { compact(q.avg_volume) } else { "-".into() },
+                match (m.vol_rate, m.rate_rel) {
+                    (Some(r), Some(rel)) => format!("{} (${} per minute, {rel:.1}x normal)", compact(r), compact(r * q.last)),
+                    (Some(r), None) => format!("{} (${} per minute)", compact(r), compact(r * q.last)),
+                    _ => "measuring...".into(),
+                },
                 m.scans.iter().map(|&k| crate::scan::KINDS[k].tag).collect::<Vec<_>>().join(" "),
                 if q.shortable_known { format!("\nshares available to short {}", compact(q.shortable)) } else { String::new() },
                 [

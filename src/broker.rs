@@ -196,7 +196,8 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
         let (lo, hi, rows) = (cfg.scan_min_price, cfg.scan_max_price, cfg.scan_rows);
         std::thread::spawn(move || scan_feed(&c, &o, k, kind.code, lo, hi, rows, &f));
     }
-    let mut watch_stop = Arc::new(AtomicBool::new(false));
+    // One stop flag per watched scanner symbol, so changing the list only starts / stops the difference.
+    let mut watched: std::collections::HashMap<String, Arc<AtomicBool>> = std::collections::HashMap::new();
 
     while !stop.load(Ordering::SeqCst) {
         while let Ok(cmd) = commands.try_recv() {
@@ -220,18 +221,39 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
                 }
                 Command::SetSymbol(_) => {}
                 Command::WatchScan(symbols) => {
-                    watch_stop.store(true, Ordering::SeqCst);
-                    watch_stop = Arc::new(AtomicBool::new(false));
+                    watched.retain(|sym, flag| {
+                        let keep = symbols.contains(sym);
+                        if !keep {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        keep
+                    });
+                    let mut started = 0u64;
                     for sym in symbols {
-                        let (c, o, f) = (client.clone(), out.clone(), (stop.clone(), watch_stop.clone()));
-                        std::thread::spawn(move || scan_quote_feed(&c, &o, &sym, &f));
+                        if watched.contains_key(&sym) {
+                            continue;
+                        }
+                        let flag = Arc::new(AtomicBool::new(false));
+                        watched.insert(sym.clone(), flag.clone());
+                        let (c, o, f) = (client.clone(), out.clone(), (stop.clone(), flag));
+                        // stagger the subscriptions: TWS accepts about 50 messages per second
+                        let delay = Duration::from_millis(40 * started);
+                        started += 1;
+                        std::thread::spawn(move || {
+                            std::thread::sleep(delay);
+                            if !stopped(&f) {
+                                scan_quote_feed(&c, &o, &sym, &f);
+                            }
+                        });
                     }
                 }
             }
         }
         if !client.is_connected() {
             feed_stop.store(true, Ordering::SeqCst);
-            watch_stop.store(true, Ordering::SeqCst);
+            for f in watched.values() {
+                f.store(true, Ordering::SeqCst);
+            }
             out.send(BrokerEvent::Disconnected("Connection to TWS was lost.".into()));
             return;
         }
@@ -267,7 +289,9 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
         std::thread::sleep(Duration::from_millis(100));
     }
     feed_stop.store(true, Ordering::SeqCst);
-    watch_stop.store(true, Ordering::SeqCst);
+    for f in watched.values() {
+        f.store(true, Ordering::SeqCst);
+    }
     std::thread::sleep(Duration::from_millis(300)); // let feed threads drop their subscriptions
     client.disconnect();
     out.send(BrokerEvent::Disconnected("Disconnected.".into()));
@@ -676,6 +700,10 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
         let mut scale = 1.0_f64;
         let mut started = true;
         let mut scan_t = 0u32;
+        let mut sim_n = 0u64;
+        let mut sim_burst: Option<(usize, u32)> = None;
+        let mut sim_px: Vec<f64> = crate::demo::SCAN.iter().map(|(_, chg, _, _)| 2.0 * (1.0 + chg / 100.0)).collect();
+        let mut sim_vol: Vec<f64> = crate::demo::SCAN.iter().map(|(_, _, rvol, _)| rvol * 400_000.0).collect();
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         while !stop2.load(Ordering::SeqCst) {
             while let Ok(cmd) = crx.try_recv() {
@@ -690,9 +718,23 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                     let rows = (0..8).map(|r| { let (sy, _, _, _) = names[(off + r * 2) % names.len()]; ScanRow { rank: r as i32 + 1, conid: ((off + r * 2) % names.len()) as i32 + 100, symbol: sy.to_string() } }).collect();
                     out.send(BrokerEvent::Scan { kind: k, rows });
                 }
-                for (sy, chg, rvol, _) in crate::demo::SCAN {
-                    out.send(BrokerEvent::ScanQuote { symbol: sy.to_string(), quote: ScanQuote { last: 2.0 * (1.0 + chg / 100.0), close: 2.0, volume: rvol * 400_000.0, avg_volume: 400_000.0, shortable: 150_000.0 * (1.0 + rvol), shortable_known: true } });
-                }
+            }
+            // Quotes for every scanner symbol each loop: slow drift and steady volume, plus a
+            // short burst in one symbol every so often so the burst detector has something to find.
+            sim_n += 1;
+            let nsym = crate::demo::SCAN.len();
+            if sim_n >= 120 && (sim_n - 120) % 130 == 0 {
+                sim_burst = Some(((sim_n as usize / 130) % nsym, 60));
+            }
+            for (i, (sy, chg, rvol, _)) in crate::demo::SCAN.iter().enumerate() {
+                let _ = (chg, rvol);
+                let bursting = matches!(sim_burst, Some((bi, left)) if bi == i && left > 0);
+                sim_px[i] *= 1.0 + (rng.next() - 0.5) * 0.0004 + if bursting { 0.0012 } else { 0.0 };
+                sim_vol[i] += (10.0 + (i % 6) as f64 * 400.0) * 0.35 + if bursting { 20_000.0 } else { 0.0 };
+                out.send(BrokerEvent::ScanQuote { symbol: sy.to_string(), quote: ScanQuote { last: sim_px[i], close: 2.0, volume: sim_vol[i], avg_volume: 400_000.0, shortable: 150_000.0 * (1.0 + rvol), shortable_known: true } });
+            }
+            if let Some((bi, left)) = sim_burst {
+                sim_burst = if left > 1 { Some((bi, left - 1)) } else { None };
             }
             scan_t = (scan_t + 1) % 40;
             if started {

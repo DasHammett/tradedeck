@@ -1,6 +1,7 @@
 mod app;
 mod book;
 mod broker;
+mod burst;
 mod chart;
 mod cache;
 mod config;

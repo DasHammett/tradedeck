@@ -27,6 +27,16 @@ pub struct Config {
     pub scan_rows: u16,
     /// Weight of each scan in the merged score: GAIN, VOL3, HOT, GAP, HALT.
     pub scan_weights: [f32; 5],
+    /// How many rows the scanner shows (5..=20).
+    pub scan_show: u16,
+    /// How many scanner symbols get live quotes (the pool the burst detector watches).
+    pub scan_pool: u16,
+    /// Burst detector settings.
+    pub burst: crate::burst::BurstParams,
+    /// Weight of volume per minute in the final ranking.
+    pub scan_vol_weight: f32,
+    /// Rows trading less than this many dollars per minute are hidden.
+    pub scan_min_dollar_min: f64,
     /// Download SEC / FINRA data for the scanner columns (FLOAT, MCAP, SQZ, INTEL).
     pub enrich: bool,
     /// E-mail address sent to the SEC in the User-Agent, as its fair-access rule requires.
@@ -70,8 +80,13 @@ impl Default for Config {
             extended_hours: true,
             scan_min_price: 0.5,
             scan_max_price: 50.0,
-            scan_rows: 25,
+            scan_rows: 50,
             scan_weights: [1.0, 1.0, 0.8, 0.6, 0.4],
+            scan_show: 10,
+            scan_pool: 60,
+            burst: crate::burst::BurstParams::default(),
+            scan_vol_weight: 2.0,
+            scan_min_dollar_min: 5000.0,
             enrich: true,
             sec_contact: String::new(),
             sqz: Default::default(),
