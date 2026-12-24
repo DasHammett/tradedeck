@@ -48,6 +48,10 @@ pub enum BrokerEvent {
     OrderStatus { id: i32, symbol: String, status: String, filled: f64, remaining: f64, avg_price: Option<f64>, terminal: bool },
     /// Shares held in a symbol (0 = flat) and the average cost per share.
     Position { symbol: String, qty: f64, avg_cost: f64 },
+    /// What an order is (sent once, when it is placed or first reported).
+    OrderInfo { id: i32, symbol: String, side: String, qty: f64, limit: Option<f64>, kind: String },
+    /// Commission and fees of one execution (the id lets the app count each only once).
+    Commission { exec_id: String, amount: f64 },
 }
 
 pub enum Command {
@@ -60,6 +64,8 @@ pub enum Command {
     Order(OrderRequest),
     /// Cancel this client's open orders in a symbol.
     CancelOrders(String),
+    /// An entry with its stop and target attached.
+    Bracket(BracketRequest),
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +75,19 @@ pub struct OrderRequest {
     pub qty: f64,
     pub limit: f64,
     pub ioc: bool,
+}
+
+/// An entry with its stop and target, sent together (the stop and target only become active when the entry fills).
+#[derive(Clone, Debug)]
+pub struct BracketRequest {
+    pub symbol: String,
+    pub side: crate::orders::Side,
+    pub qty: f64,
+    pub entry: f64,
+    pub stop: f64,
+    pub target: f64,
+    /// The stop is a stop-limit; its limit is this far beyond the stop price.
+    pub stop_slack: f64,
 }
 
 /// Handle to a running connection. Dropping it asks the workers to stop.
@@ -220,6 +239,8 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
         std::thread::spawn(move || order_feed(&c, &o, &f, &b));
         let (c, o, f, a) = (client.clone(), out.clone(), stop.clone(), account.clone());
         std::thread::spawn(move || position_feed(&c, &o, &f, &a));
+        let (c, o, a) = (client.clone(), out.clone(), account.clone());
+        std::thread::spawn(move || todays_commissions(&c, &o, &a));
     }
     // One stop flag per watched scanner symbol, so changing the list only starts / stops the difference.
     let mut watched: std::collections::HashMap<String, Arc<AtomicBool>> = std::collections::HashMap::new();
@@ -246,6 +267,7 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
                 }
                 Command::SetSymbol(_) => {}
                 Command::Order(req) => place_order(&client, out, cfg, &account, &orders, &req),
+                Command::Bracket(req) => place_bracket(&client, out, cfg, &account, &orders, &req),
                 Command::CancelOrders(symbol) => {
                     let ids: Vec<i32> = orders.lock().map(|m| m.iter().filter(|(_, (s, open))| *open && *s == symbol).map(|(id, _)| *id).collect()).unwrap_or_default();
                     if ids.is_empty() {
@@ -632,9 +654,54 @@ fn place_order(client: &Client, out: &Out, cfg: &Config, account: &str, book: &O
             if let Ok(mut m) = book.lock() {
                 m.insert(id, (req.symbol.clone(), true));
             }
+            out.send(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: Some(req.limit), kind: if req.ioc { "LMT IOC".into() } else { "LMT".into() } });
             out.log(format!("ORDER  #{id} {} {} {} @ {} limit{} sent to account {account}", req.side.word(), req.qty, req.symbol, req.limit, if req.ioc { " (IOC)" } else { "" }));
         }
         Err(e) => out.log(format!("ORDER  {} {} {} was not sent: {e}", req.side.word(), req.qty, req.symbol)),
+    }
+}
+
+/// Entry limit, take-profit limit and stop-limit, linked to the entry and sent in one go.
+/// The stop and the target stay dormant at the broker until the entry fills.
+fn place_bracket(client: &Client, out: &Out, cfg: &Config, account: &str, book: &OrderBook, req: &BracketRequest) {
+    use ibapi::orders::{Action, Order, OrderType, TimeInForce};
+    if cfg.paper_only && !cfg.is_paper_port() {
+        out.log("ORDER  refused: paper-only mode is on but the port is not a paper port");
+        return;
+    }
+    let long = req.side == crate::orders::Side::Buy;
+    // Sanity: the stop must be on the losing side of the entry and the target on the winning side.
+    let ok = if long { req.stop < req.entry && req.target > req.entry } else { req.stop > req.entry && req.target < req.entry };
+    if !ok || req.qty < 1.0 {
+        out.log("ORDER  bracket refused: stop and target are on the wrong sides of the entry");
+        return;
+    }
+    let contract = Contract::stock(&req.symbol).build();
+    let (entry_action, exit_action) = if long { (Action::Buy, Action::Sell) } else { (Action::Sell, Action::Buy) };
+    let base = |action: Action| Order { action, total_quantity: req.qty, outside_rth: true, tif: TimeInForce::Day, account: account.to_string(), ..Default::default() };
+    let parent_id = client.next_order_id();
+    let target_id = client.next_order_id();
+    let stop_id = client.next_order_id();
+    let parent = Order { order_id: parent_id, order_type: Some(OrderType::Limit), limit_price: Some(req.entry), transmit: false, ..base(entry_action) };
+    let target = Order { order_id: target_id, parent_id, order_type: Some(OrderType::Limit), limit_price: Some(req.target), transmit: false, ..base(exit_action) };
+    let slack = req.stop_slack.max(0.0);
+    let stop_limit = if long { req.stop - slack } else { req.stop + slack };
+    let stop = Order { order_id: stop_id, parent_id, order_type: Some(OrderType::StopLimit), aux_price: Some(req.stop), limit_price: Some(stop_limit.max(0.0001)), transmit: true, ..base(exit_action) };
+    match client.submit_orders([(parent_id, &contract, &parent), (target_id, &contract, &target), (stop_id, &contract, &stop)]) {
+        Ok(()) => {
+            if let Ok(mut m) = book.lock() {
+                for id in [parent_id, target_id, stop_id] {
+                    m.insert(id, (req.symbol.clone(), true));
+                }
+            }
+            let info = |id: i32, side: crate::orders::Side, limit: f64, kind: &str| BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: side.word().to_string(), qty: req.qty, limit: Some(limit), kind: kind.to_string() };
+            let exit_side = if long { crate::orders::Side::Sell } else { crate::orders::Side::Buy };
+            out.send(info(parent_id, req.side, req.entry, "LMT"));
+            out.send(info(target_id, exit_side, req.target, "LMT TARGET"));
+            out.send(info(stop_id, exit_side, req.stop, "STP LMT"));
+            out.log(format!("ORDER  bracket #{parent_id}/#{target_id}/#{stop_id} {} {} {} @ {} target {} stop {} (limit {}) sent to account {account}", req.side.word(), req.qty, req.symbol, req.entry, req.target, req.stop, stop_limit));
+        }
+        Err(e) => out.log(format!("ORDER  bracket for {} was not sent: {e}", req.symbol)),
     }
 }
 
@@ -668,6 +735,14 @@ fn order_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, book: &OrderBo
                     if let Ok(mut m) = book.lock() {
                         m.entry(d.order.order_id).or_insert((d.contract.symbol.to_string(), true));
                     }
+                    let side = format!("{:?}", d.order.action).to_uppercase();
+                    let side = if side.starts_with("BUY") { "BUY".to_string() } else { "SELL".to_string() };
+                    let kind = d.order.order_type.as_ref().map(|t| format!("{t:?}")).unwrap_or_default();
+                    let kind = if kind.to_uppercase().starts_with("LIMIT") { "LMT".to_string() } else { kind.to_uppercase() };
+                    out.send(BrokerEvent::OrderInfo { id: d.order.order_id, symbol: d.contract.symbol.to_string(), side, qty: d.order.total_quantity, limit: d.order.limit_price, kind });
+                }
+                Ok(SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(c))) => {
+                    out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
                 }
                 Ok(SubscriptionItem::Notice(n)) => out.log(format!("ORDER  TWS notice: {n:?}")),
                 Err(e) => out.log(format!("ORDER  update stream: {e}")),
@@ -675,6 +750,24 @@ fn order_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, book: &OrderBo
             }
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Commissions of the executions already done today (so the banner is right after a restart).
+fn todays_commissions(client: &Client, out: &Out, account: &str) {
+    use ibapi::orders::{ExecutionFilter, Executions};
+    let filter = ExecutionFilter { account: account.to_string(), ..Default::default() };
+    let sub = match client.executions(filter) {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("Today's executions unavailable: {e}"));
+            return;
+        }
+    };
+    for item in sub.iter() {
+        if let Ok(SubscriptionItem::Data(Executions::CommissionAndFeesReport(c))) = item {
+            out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
+        }
     }
 }
 
@@ -829,6 +922,7 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
         let mut scan_t = 0u32;
         let mut sim_n = 0u64;
         let mut sim_order_id = 0i32;
+        let mut sim_working: Vec<(i32, String, f64)> = Vec::new();
         let mut sim_pos: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
         let mut sim_burst: Option<(usize, u32)> = None;
         let mut sim_px: Vec<f64> = crate::demo::SCAN.iter().map(|(_, chg, _, _)| 2.0 * (1.0 + chg / 100.0)).collect();
@@ -853,10 +947,48 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                         e.0 = new_qty;
                         let (q, a) = *e;
                         out.log(format!("ORDER  #{sim_order_id} {} {} {} @ {} limit sent (simulated)", req.side.word(), req.qty, req.symbol, req.limit));
+                        out.send(BrokerEvent::OrderInfo { id: sim_order_id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: Some(req.limit), kind: if req.ioc { "LMT IOC".into() } else { "LMT".into() } });
+                        out.send(BrokerEvent::Commission { exec_id: format!("sim{sim_order_id}"), amount: (req.qty * 0.005).max(1.0) });
                         out.send(BrokerEvent::OrderStatus { id: sim_order_id, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(req.limit), terminal: true });
                         out.send(BrokerEvent::Position { symbol: req.symbol, qty: q, avg_cost: a });
                     }
-                    Command::CancelOrders(sym) => out.log(format!("ORDER  no open orders in {sym} to cancel (simulated)")),
+                    Command::Bracket(req) => {
+                        use crate::orders::Side;
+                        let exit = if req.side == Side::Buy { Side::Sell } else { Side::Buy };
+                        let (pid, tid, sid) = (sim_order_id + 1, sim_order_id + 2, sim_order_id + 3);
+                        sim_order_id += 3;
+                        let kinds = [(pid, req.side, req.entry, "LMT"), (tid, exit, req.target, "LMT TARGET"), (sid, exit, req.stop, "STP LMT")];
+                        for (id, side, px, kind) in kinds {
+                            out.send(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: side.word().to_string(), qty: req.qty, limit: Some(px), kind: kind.into() });
+                        }
+                        out.log(format!("ORDER  bracket #{pid}/#{tid}/#{sid} {} {} {} @ {} target {} stop {} sent (simulated)", req.side.word(), req.qty, req.symbol, req.entry, req.target, req.stop));
+                        // The entry fills at once; the target and stop stay working.
+                        let signed = if req.side == Side::Buy { req.qty } else { -req.qty };
+                        let e = sim_pos.entry(req.symbol.clone()).or_insert((0.0, 0.0));
+                        let new_qty = e.0 + signed;
+                        if signed > 0.0 && new_qty > 0.0 {
+                            e.1 = (e.0 * e.1 + signed * req.entry) / new_qty;
+                        }
+                        e.0 = new_qty;
+                        let (q, a) = *e;
+                        out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0) });
+                        out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(req.entry), terminal: true });
+                        out.send(BrokerEvent::Position { symbol: req.symbol.clone(), qty: q, avg_cost: a });
+                        for id in [tid, sid] {
+                            out.send(BrokerEvent::OrderStatus { id, symbol: req.symbol.clone(), status: "Submitted".into(), filled: 0.0, remaining: req.qty, avg_price: None, terminal: false });
+                        }
+                        sim_working.extend([(tid, req.symbol.clone(), req.qty), (sid, req.symbol.clone(), req.qty)]);
+                    }
+                    Command::CancelOrders(sym) => {
+                        let (mine, rest): (Vec<_>, Vec<_>) = sim_working.drain(..).partition(|(_, s, _)| *s == sym);
+                        sim_working = rest;
+                        if mine.is_empty() {
+                            out.log(format!("ORDER  no open orders in {sym} to cancel (simulated)"));
+                        }
+                        for (id, s, q) in mine {
+                            out.send(BrokerEvent::OrderStatus { id, symbol: s, status: "Cancelled".into(), filled: 0.0, remaining: q, avg_price: None, terminal: true });
+                        }
+                    }
                     _ => {}
                 }
             }

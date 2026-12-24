@@ -222,3 +222,11 @@ Scanner capped (scan_show, default 10, max 20), volume-per-minute term and dolla
 
 ## Round 6: order entry
 `src/orders.rs` (plan(): marketable limit price, shares/$/fraction sizing, short and size limits; tested), broker `Command::Order / CancelOrders`, order update stream and positions feed, order panel under the depth (`order_entry` in app.rs), hotkeys F1-F5, Settings > Orders. Simulated broker fills orders instantly. NOT TESTED against real TWS: first run on the paper account with 1 share. Next: stops / take-profit and drag-able lines on charts, real Orders/Positions tabs, commissions.
+
+
+## Round 7
+Orders tab, Open positions tab and banner commissions are real (broker: OrderInfo and Commission events; app: OrderRow list, Account.commissions). Not tested against real TWS: commission reports and `executions()` at connect. Still missing: stop/take-profit orders.
+
+
+## Round 8
+Buttons show ask/bid. Chart bracket: `chart.rs` (`Draft`, `TradeUi`, `TradeEnv`, `draw_draft`), `broker.rs` (`Command::Bracket`, `place_bracket`: parent LMT + target LMT + stop STP LMT, children linked by parent id, last child transmits). Untested on real TWS: the bracket submission itself and whether children are accepted pre-market. Next: modify stop/target of an open position by dragging (needs order ids of the children kept per symbol, then `place_order` with the same id).

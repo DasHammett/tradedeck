@@ -3,6 +3,7 @@
 
 use crate::market::Tf;
 use crate::model::Candle;
+use crate::orders::{tick, Side};
 use crate::theme::*;
 use crate::timefmt::*;
 use eframe::egui;
@@ -41,7 +42,45 @@ pub struct ChartView {
     pub manual: Option<(f64, f64)>,
 }
 
+/// A bracket being laid out on a chart: entry, stop and target lines the user can drag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub symbol: String,
+    pub slot: usize,
+    pub side: Side,
+    pub entry: f64,
+    pub stop: f64,
+    pub tp: f64,
+}
+
+/// Chart-trading state: armed (waiting for a click on a price) or a draft on one chart.
+#[derive(Default)]
+pub struct TradeUi {
+    pub armed: Option<Side>,
+    pub draft: Option<Draft>,
+}
+
+/// What the chart needs to size and allow a bracket.
+pub struct TradeEnv {
+    pub risk: f64,
+    pub max_shares: f64,
+    pub max_dollars: f64,
+    /// None when the bracket can be sent, else the reason it cannot.
+    pub blocked: Option<String>,
+}
+
+/// Shares for a bracket: the risk budget over the stop distance, within the size limits.
+/// Returns (shares, limited by a size cap).
+pub fn bracket_qty(d: &Draft, env: &TradeEnv) -> (f64, bool) {
+    let dist = (d.entry - d.stop).abs().max(tick(d.entry));
+    let raw = (env.risk / dist).floor().max(1.0);
+    let cap = env.max_shares.min((env.max_dollars / d.entry.max(1e-6)).floor()).max(1.0);
+    (raw.min(cap), raw > cap)
+}
+
 pub struct ChartCtl<'a> {
+    pub trade: &'a mut TradeUi,
+    pub env: &'a TradeEnv,
     pub views: &'a mut [ChartView; 4],
     pub annots: &'a mut Vec<Annot>,
     pub tool: &'a mut Tool,
@@ -52,6 +91,8 @@ pub struct ChartOut {
     pub picked: Option<Tf>,
     pub hovered: bool,
     pub annots_changed: bool,
+    /// The Confirm button of a draft was pressed: the bracket and its share count.
+    pub confirm: Option<(Draft, f64)>,
 }
 
 const ANNOT_COLOR: Color32 = AMBER;
@@ -163,7 +204,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Candle], note: &str, typing: &str, ctl: &mut ChartCtl) -> ChartOut {
-    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false };
+    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false, confirm: None };
 
     // ---- header: ticker, timeframe, state, annotation tools
     ui.horizontal(|ui| {
@@ -195,6 +236,15 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
             if ui.button(RichText::new("Clear").size(12.0)).on_hover_text("Remove all lines on this symbol (Ctrl+Delete). Right-click a single line to remove just that one.").clicked() && !ctl.annots.is_empty() {
                 ctl.annots.clear();
                 out.annots_changed = true;
+            }
+            for (side, label, col) in [(Side::Sell, "Sell", RED), (Side::Buy, "Buy", GREEN)] {
+                let on = ctl.trade.armed == Some(side);
+                let b = egui::Button::new(RichText::new(label).size(12.0).color(if on { BG } else { col })).fill(if on { col } else { col.gamma_multiply(0.12) }).stroke(Stroke::new(1.0, col));
+                if ui.add(b).on_hover_text(format!("Lay out a {} bracket: click a price on any chart, drag the lines, then press Confirm. (Ctrl+{})", label.to_lowercase(), if side == Side::Buy { "B" } else { "Shift+S" })).clicked() {
+                    ctl.trade.armed = if on { None } else { Some(side) };
+                    ctl.trade.draft = None;
+                    *ctl.tool = Tool::None;
+                }
             }
             for (tool, label, tip) in [(Tool::Trend, "Trend", "Trend line: click two points (Ctrl+T)"), (Tool::HLine, "Level", "Horizontal level: click a price (Ctrl+H)")] {
                 let on = *ctl.tool == tool;
@@ -269,6 +319,13 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
     let price_h = plot.height() * 0.82;
     let lo = shown.iter().map(|c| c.l).fold(f64::MAX, f64::min);
     let hi = shown.iter().map(|c| c.h).fold(f64::MIN, f64::max);
+    let (mut lo, mut hi) = (lo, hi);
+    if let Some(d) = ctl.trade.draft.as_ref().filter(|d| d.slot == slot && d.symbol == symbol) {
+        for v in [d.entry, d.stop, d.tp] {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
     let pad = ((hi - lo) * 0.08).max(hi.abs() * 0.0005).max(0.005);
     let (mut pl, mut ph) = (lo - pad, hi + pad);
     {
@@ -394,8 +451,38 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
         }
     }
 
+    // ---- chart trading: a click while armed lays out the bracket; the lines are then draggable
+    if let Some(d) = &ctl.trade.draft {
+        if d.symbol != symbol {
+            ctl.trade.draft = None;
+        }
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && (ctl.trade.armed.is_some() || ctl.trade.draft.is_some()) {
+        ctl.trade.armed = None;
+        ctl.trade.draft = None;
+    }
+    if let Some(side) = ctl.trade.armed {
+        if resp.clicked() {
+            if let Some(q) = resp.interact_pointer_pos().filter(|q| plot.contains(*q)) {
+                let tk = tick(candles[n - 1].c);
+                let r2 = |v: f64| (v / tk).round() * tk;
+                let entry = r2(price_at(q.y));
+                let dist = r2(((ph - pl) * 0.1).max(tk * 5.0));
+                let sg = if side == Side::Buy { 1.0 } else { -1.0 };
+                ctl.trade.draft = Some(Draft { symbol: symbol.to_string(), slot, side, entry, stop: r2(entry - sg * dist), tp: r2(entry + sg * 2.0 * dist) });
+                ctl.trade.armed = None;
+            }
+        }
+    }
+    if ctl.trade.armed.is_some() && in_plot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if ctl.trade.draft.as_ref().is_some_and(|d| d.slot == slot) {
+        draw_draft(ui, &p, &pc, rect, plot, ctl, slot, &y, &price_at, &mut out);
+    }
+
     // ---- clicking: place annotations / delete the nearest one
-    if resp.clicked() && *ctl.tool != Tool::None {
+    if resp.clicked() && *ctl.tool != Tool::None && ctl.trade.armed.is_none() {
         if let Some(q) = resp.interact_pointer_pos().filter(|q| plot.contains(*q)) {
             let price = price_at(q.y);
             let t = time_of_idx(candles, tf, first_f + (q.x - plot.min.x) / step - 0.5);
@@ -444,6 +531,130 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
     out
 }
 
+const STOP_COL: Color32 = Color32::from_rgb(0xf0, 0x88, 0x3e);
+const TARGET_COL: Color32 = Color32::from_rgb(0x7e, 0xe2, 0xb0);
+
+fn money_text(v: f64) -> String {
+    format!("{}${:.2}", if v < 0.0 { "-" } else { "+" }, v.abs())
+}
+
+/// The three bracket lines with their labels, the entry box with Confirm, and the dragging.
+#[allow(clippy::too_many_arguments)]
+fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, rect: Rect, plot: Rect, ctl: &mut ChartCtl, slot: usize, y: &dyn Fn(f64) -> f32, price_at: &dyn Fn(f32) -> f64, out: &mut ChartOut) {
+    let Some(mut d) = ctl.trade.draft.clone() else { return };
+    let long = d.side == Side::Buy;
+    let tk = tick(d.entry);
+    let r2 = |v: f64| ((v / tk).round() * tk).max(tk);
+    let dir = if long { 1.0 } else { -1.0 };
+    let alone = ui.input(|i| i.modifiers.shift);
+
+    // Drag handling first, so the lines drawn below already show the new prices.
+    let ids = [("entry", 0), ("stop", 1), ("tp", 2)];
+    for (name, k) in ids {
+        let price = [d.entry, d.stop, d.tp][k];
+        let yy = y(price);
+        if yy < plot.min.y - 4.0 || yy > plot.max.y + 4.0 {
+            continue;
+        }
+        let hit = Rect::from_min_max(Pos2::new(plot.min.x, yy - 5.0), Pos2::new(plot.max.x, yy + 5.0));
+        let r = ui.interact(hit, ui.id().with(("bracket", slot, name)), Sense::drag());
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if r.dragged() {
+            if let Some(q) = r.interact_pointer_pos() {
+                let v = r2(price_at(q.y.clamp(plot.min.y, plot.max.y)));
+                match name {
+                    "entry" => {
+                        let (so, to) = (d.stop - d.entry, d.tp - d.entry);
+                        if alone {
+                            // Entry alone: it may only move between the stop and the target.
+                            let (a, b) = if long { (d.stop + tk, d.tp - tk) } else { (d.tp + tk, d.stop - tk) };
+                            d.entry = v.clamp(a, b.max(a));
+                        } else {
+                            let e = v.max(tk - so.min(to).min(0.0));
+                            d.entry = e;
+                            d.stop = r2(e + so);
+                            d.tp = r2(e + to);
+                        }
+                    }
+                    "stop" => d.stop = if long { v.min(d.entry - tk) } else { v.max(d.entry + tk) },
+                    _ => d.tp = if long { v.max(d.entry + tk) } else { v.min(d.entry - tk) },
+                }
+            }
+        }
+    }
+
+    let (qty, capped) = bracket_qty(&d, ctl.env);
+    let risk = (d.entry - d.stop).abs();
+    let rr = (d.tp - d.entry).abs() / risk.max(tk);
+    let tag_x = rect.max.x - 28.0;
+    let side_word = if long { "BUY" } else { "SELL" };
+
+    let line = |price: f64, col: Color32, label: String| {
+        let yy = y(price);
+        if yy < plot.min.y - 1.0 || yy > plot.max.y + 1.0 {
+            return;
+        }
+        // dashed line
+        let mut x = plot.min.x;
+        while x < plot.max.x {
+            pc.line_segment([Pos2::new(x, yy), Pos2::new((x + 6.0).min(plot.max.x), yy)], Stroke::new(1.3, col));
+            x += 10.0;
+        }
+        let tag = Rect::from_center_size(Pos2::new(tag_x, yy), Vec2::new(52.0, 18.0));
+        p.rect_filled(tag, CornerRadius::same(3), col);
+        p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price), mono(13.0), BG);
+        if !label.is_empty() {
+            let galley = pc.layout_no_wrap(label, mono(12.0), col);
+            let box_r = Rect::from_center_size(Pos2::new(plot.max.x - 8.0 - galley.size().x / 2.0 - 6.0, yy), galley.size() + Vec2::new(12.0, 6.0));
+            pc.rect_filled(box_r, CornerRadius::same(4), CARD);
+            pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
+            pc.galley(box_r.min + Vec2::new(6.0, 3.0), galley, col);
+        }
+    };
+    line(d.stop, STOP_COL, format!("STOP {} · {}", fmt_price(d.stop), money_text((d.stop - d.entry) * qty * dir)));
+    line(d.tp, TARGET_COL, format!("TARGET {} · {} · {rr:.1}R", fmt_price(d.tp), money_text((d.tp - d.entry) * qty * dir)));
+    line(d.entry, BLUE, String::new());
+
+    // Entry box on the left: what will be sent, the risk, and the buttons.
+    let ye = y(d.entry);
+    let box_size = Vec2::new(188.0, 70.0);
+    let top = (ye - box_size.y / 2.0).clamp(plot.min.y + 2.0, (plot.max.y - box_size.y - 2.0).max(plot.min.y + 2.0));
+    let b = Rect::from_min_size(Pos2::new(plot.min.x + 6.0, top), box_size);
+    p.rect_filled(b, CornerRadius::same(5), CARD);
+    p.rect_stroke(b, CornerRadius::same(5), Stroke::new(1.0, BLUE), StrokeKind::Inside);
+    p.text(b.min + Vec2::new(8.0, 10.0), Align2::LEFT_CENTER, format!("{side_word} {qty} @ {}", fmt_price(d.entry)), mono(13.0), BLUE);
+    let sub = if capped { format!("risk ${:.0} · {rr:.1}R · size capped", qty * risk) } else { format!("risk ${:.0} · {rr:.1}R", qty * risk) };
+    p.text(b.min + Vec2::new(8.0, 26.0), Align2::LEFT_CENTER, sub, mono(11.0), if capped { AMBER } else { MUTED });
+    let col = if long { GREEN } else { RED };
+    let ok_r = Rect::from_min_size(b.min + Vec2::new(8.0, 40.0), Vec2::new(128.0, 24.0));
+    let x_r = Rect::from_min_size(b.min + Vec2::new(142.0, 40.0), Vec2::new(38.0, 24.0));
+    let enabled = ctl.env.blocked.is_none();
+    let ok = ui.interact(ok_r, ui.id().with(("bracket-ok", slot)), if enabled { Sense::click() } else { Sense::hover() });
+    p.rect_filled(ok_r, CornerRadius::same(5), col.gamma_multiply(if !enabled { 0.08 } else if ok.hovered() { 0.45 } else { 0.22 }));
+    p.rect_stroke(ok_r, CornerRadius::same(5), Stroke::new(1.0, col.gamma_multiply(if enabled { 1.0 } else { 0.4 })), StrokeKind::Inside);
+    p.text(ok_r.center(), Align2::CENTER_CENTER, format!("Confirm {}", side_word.to_lowercase()), mono(12.0), col.gamma_multiply(if enabled { 1.0 } else { 0.4 }));
+    let ok = match &ctl.env.blocked {
+        Some(why) => ok.on_hover_text(why.clone()),
+        None => ok.on_hover_text("Send the entry with its stop and target attached"),
+    };
+    let xr = ui.interact(x_r, ui.id().with(("bracket-x", slot)), Sense::click());
+    p.rect_filled(x_r, CornerRadius::same(5), if xr.hovered() { BORDER } else { BG });
+    p.rect_stroke(x_r, CornerRadius::same(5), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+    p.text(x_r.center(), Align2::CENTER_CENTER, "x", mono(12.0), MUTED);
+    if xr.on_hover_text("Discard (Esc)").clicked() {
+        ctl.trade.draft = None;
+        return;
+    }
+    if ok.clicked() && enabled {
+        out.confirm = Some((d.clone(), qty));
+        ctl.trade.draft = None;
+        return;
+    }
+    ctl.trade.draft = Some(d);
+}
+
 pub fn typing_overlay(p: &egui::Painter, rect: Rect, typing: &str, hovered: bool) {
     if !hovered || typing.is_empty() {
         return;
@@ -484,5 +695,29 @@ mod tests {
         let (a, b) = (Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0));
         assert!((dist_to_segment(Pos2::new(5.0, 3.0), a, b) - 3.0).abs() < 1e-6);
         assert!((dist_to_segment(Pos2::new(13.0, 4.0), a, b) - 5.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::*;
+
+    fn draft(entry: f64, stop: f64) -> Draft {
+        Draft { symbol: "ABCD".into(), slot: 0, side: Side::Buy, entry, stop, tp: entry + 2.0 * (entry - stop) }
+    }
+
+    #[test]
+    fn shares_come_from_the_risk_budget_and_stop_distance() {
+        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 100_000.0, blocked: None };
+        assert_eq!(bracket_qty(&draft(5.56, 5.46), &env), (500.0, false));
+    }
+
+    #[test]
+    fn size_limits_cap_the_shares() {
+        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 10_000.0, blocked: None };
+        // $50 / $0.01 = 5000 shares, but 5000 x 5.56 is over $10,000
+        let (q, capped) = bracket_qty(&draft(5.56, 5.55), &env);
+        assert_eq!(q, 1798.0);
+        assert!(capped);
     }
 }

@@ -174,3 +174,16 @@ Under the market depth. **Off by default**: tick Settings > Orders > "enable ord
 - The position banner above the depth now shows the real position and its unrealised P&L. Order status and errors from TWS go to the Log tab (lines starting with `ORDER`).
 
 Not built yet: stop and take-profit orders, dragging order lines on the charts, an Orders / Positions tab filled with real data.
+
+
+### Round 7: orders, positions, commissions
+
+The Orders tab lists today's orders (newest first, with a Cancel button on working ones), the Open positions tab lists positions with last price and P&L (Sell all works for the symbol on the charts), and the banner shows the commissions and fees of today's executions (read from TWS commission reports, counted once per execution, and loaded for earlier executions at connect). STOP/TARGET stays empty until stop orders exist.
+
+
+### Round 8: ask on the button, chart brackets
+
+- The BUY and SELL buttons show the plain ask and bid. The order is still a limit at the ask plus (or bid minus) the buffer, which is set in the order panel ("buffer $") and in Settings, and shown in the confirmation line.
+- Chart trading: Ctrl+B (buy) or Ctrl+Shift+S (sell), or the Buy / Sell buttons in a chart header. Click a price on any chart: the entry (blue), stop (orange) and target (green) lines appear. Drag any line; dragging the entry moves the whole bracket, Shift+drag moves the entry alone. The box at the entry shows the shares (risk per bracket divided by the stop distance, within the size limits), the dollars at risk and the R multiple. **Confirm** sends the entry with the stop and target attached; Esc or x discards.
+- The stop is a stop-limit (market stops are not accepted outside regular hours); its limit is "stop slack $" beyond the stop (Settings).
+- Not built yet: dragging the stop and target of an open position to modify the live orders.

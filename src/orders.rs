@@ -49,6 +49,11 @@ pub struct OrderCfg {
     pub max_dollars: f64,
     /// Dollars beyond the touch for an aggressive order (limited to 2 % of the price).
     pub offset: f64,
+    /// Dollars at risk per chart-drawn bracket: the share count is this divided by the stop distance.
+    pub risk_dollars: f64,
+    /// A bracket's stop is a stop-limit (market stops are not accepted outside regular hours):
+    /// its limit sits this many dollars beyond the stop price.
+    pub stop_slack: f64,
     /// Join the near side of the book instead of crossing the spread (buy at the bid, sell at the ask).
     pub passive: bool,
     /// Let a sell be larger than the position (opens a short).
@@ -62,7 +67,7 @@ pub struct OrderCfg {
 
 impl Default for OrderCfg {
     fn default() -> Self {
-        Self { enabled: false, confirm: true, max_shares: 5000.0, max_dollars: 10_000.0, offset: 0.02, passive: false, allow_short: false, ioc: false, mode: SizeMode::Shares, shares: 100.0, dollars: 1000.0 }
+        Self { enabled: false, confirm: true, max_shares: 5000.0, max_dollars: 10_000.0, offset: 0.02, risk_dollars: 50.0, stop_slack: 0.05, passive: false, allow_short: false, ioc: false, mode: SizeMode::Shares, shares: 100.0, dollars: 1000.0 }
     }
 }
 
@@ -71,6 +76,8 @@ pub struct Plan {
     pub side: Side,
     pub qty: f64,
     pub limit: f64,
+    /// The touch the limit was built from: the ask for a buy, the bid for a sell (before the buffer).
+    pub reference: f64,
 }
 
 impl Plan {
@@ -141,7 +148,7 @@ pub fn plan(side: Side, amount: Amount, bid: f64, ask: f64, last: f64, position:
     if qty * limit > cfg.max_dollars {
         return Err(format!("${:.0} is over the limit of ${:.0} (Settings)", qty * limit, cfg.max_dollars));
     }
-    Ok(Plan { side, qty, limit })
+    Ok(Plan { side, qty, limit, reference })
 }
 
 #[cfg(test)]

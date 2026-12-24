@@ -1,8 +1,9 @@
 //! Window layout and the settings screen.
 
+use crate::orders::Side;
 use crate::broker::{self, BrokerEvent, BrokerHandle};
 use crate::config::{Config, DataKind, PRESETS};
-use crate::chart::{chart_card, panel_header, Annot, ChartCtl, ChartView, Pending, Tool};
+use crate::chart::{chart_card, panel_header, Annot, ChartCtl, ChartView, Draft, Pending, Tool, TradeEnv, TradeUi};
 use crate::demo;
 use crate::layout::{drag_divider, Layout};
 use crate::market::{Market, Quote, TapeSide, Tf};
@@ -40,6 +41,24 @@ struct Account {
     daily: Option<f64>,
     unrealized: Option<f64>,
     realized: Option<f64>,
+    /// Commissions and fees of today's executions, and which executions are already counted.
+    commissions: f64,
+    seen_execs: std::collections::HashSet<String>,
+}
+
+/// One line of the Orders tab.
+struct OrderRow {
+    id: i32,
+    time: u64,
+    symbol: String,
+    side: String,
+    kind: String,
+    qty: f64,
+    limit: Option<f64>,
+    status: String,
+    filled: f64,
+    avg: Option<f64>,
+    open: bool,
 }
 
 pub struct App {
@@ -67,6 +86,7 @@ pub struct App {
     detector: crate::burst::Detector,
     /// Shares held and average cost per share, by symbol.
     positions: std::collections::HashMap<String, (f64, f64)>,
+    orders: Vec<OrderRow>,
     ord: OrderUi,
     /// Detected bursts, newest first.
     bursts: Vec<crate::burst::Burst>,
@@ -81,6 +101,7 @@ pub struct App {
     annots: std::collections::HashMap<String, Vec<Annot>>,
     tool: Tool,
     pending: Option<Pending>,
+    trade: TradeUi,
     scan_info: Vec<crate::intel::RowInfo>,
     enricher: Option<crate::enrich::Enricher>,
     enrich_rx: Option<std::sync::mpsc::Receiver<crate::enrich::Event>>,
@@ -146,7 +167,33 @@ impl App {
         }
     }
 
+    fn send_bracket(&mut self, d: Draft, qty: f64) {
+        let line = format!("ORDER  bracket requested: {} {} {} @ {} stop {} target {}", d.side.word(), qty, d.symbol, fmt_price(d.entry), fmt_price(d.stop), fmt_price(d.tp));
+        self.log(&line);
+        self.ord.status = "bracket sent...".into();
+        if let Some(h) = &self.handle {
+            let _ = h.commands.send(crate::broker::Command::Bracket(crate::broker::BracketRequest {
+                symbol: d.symbol,
+                side: d.side,
+                qty,
+                entry: d.entry,
+                stop: d.stop,
+                target: d.tp,
+                stop_slack: self.cfg.orders.stop_slack,
+            }));
+        }
+    }
+
     fn handle_chart_keys(&mut self, ctx: &egui::Context, symbol: &str) {
+        let (arm_buy, arm_sell) = ctx.input(|i| (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::B), i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S)));
+        for (go, side) in [(arm_buy, Side::Buy), (arm_sell, Side::Sell)] {
+            if go {
+                self.trade.armed = if self.trade.armed == Some(side) { None } else { Some(side) };
+                self.trade.draft = None;
+                self.tool = Tool::None;
+                self.pending = None;
+            }
+        }
         let (esc, ctrl_h, ctrl_t, ctrl_del) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
@@ -192,6 +239,7 @@ impl App {
             scan_watched: vec![],
             detector: Default::default(),
             positions: std::collections::HashMap::new(),
+            orders: Vec::new(),
             ord: OrderUi::default(),
             bursts: vec![],
             last_refresh: 0.0,
@@ -203,6 +251,7 @@ impl App {
             annots: annotations_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
             tool: Tool::None,
             pending: None,
+            trade: TradeUi::default(),
             scan_info: vec![],
             enricher: None,
             enrich_rx: None,
@@ -524,7 +573,46 @@ impl App {
                     let line = format!("#{id} {symbol} {status}, filled {filled} of {}{avg}", filled + remaining);
                     self.log(&format!("ORDER  {line}"));
                     self.ord.status = line;
-                    let _ = terminal;
+                    let now = crate::burst::now_secs() as u64;
+                    let row = match self.orders.iter().position(|o| o.id == id) {
+                        Some(i) => &mut self.orders[i],
+                        None => {
+                            self.orders.push(OrderRow { id, time: now, symbol: symbol.clone(), side: String::new(), kind: String::new(), qty: filled + remaining, limit: None, status: String::new(), filled: 0.0, avg: None, open: true });
+                            self.orders.last_mut().unwrap()
+                        }
+                    };
+                    if row.symbol.is_empty() {
+                        row.symbol = symbol;
+                    }
+                    row.status = status;
+                    row.filled = filled;
+                    row.qty = row.qty.max(filled + remaining);
+                    row.avg = avg_price.filter(|p| *p > 0.0);
+                    row.open = !terminal;
+                }
+                BrokerEvent::OrderInfo { id, symbol, side, qty, limit, kind } => {
+                    let now = crate::burst::now_secs() as u64;
+                    let i = match self.orders.iter().position(|o| o.id == id) {
+                        Some(i) => i,
+                        None => {
+                            self.orders.push(OrderRow { id, time: now, symbol: String::new(), side: String::new(), kind: String::new(), qty, limit: None, status: "Submitted".into(), filled: 0.0, avg: None, open: true });
+                            self.orders.len() - 1
+                        }
+                    };
+                    let r = &mut self.orders[i];
+                    r.symbol = symbol;
+                    r.side = side;
+                    r.kind = kind;
+                    r.qty = qty.max(r.filled);
+                    r.limit = limit.filter(|p| *p > 0.0 && *p < 1e12);
+                    if self.orders.len() > 200 {
+                        self.orders.remove(0);
+                    }
+                }
+                BrokerEvent::Commission { exec_id, amount } => {
+                    if amount.is_finite() && amount < 1e9 && self.acct.seen_execs.insert(exec_id) {
+                        self.acct.commissions += amount;
+                    }
                 }
                 BrokerEvent::ExchQuote { .. } | BrokerEvent::Bars { .. } | BrokerEvent::Trade { .. } | BrokerEvent::Quote { .. } | BrokerEvent::Depth { .. } => {}
             }
@@ -657,7 +745,7 @@ impl eframe::App for App {
                 if let Some(st) = egui::containers::panel::PanelState::load(ctx, root.scope_id().with(scan_id)) {
                     self.layout.scanner_w = st.size().x;
                 }
-                let (picked, hover, annots_changed, order_act, save_orders_cfg) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
+                let (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
                     let h = ui.available_height();
                     let gap = 12.0;
                     let top_h = (h * self.layout.top_frac).clamp(100.0, (h - gap - 160.0).max(100.0)).round();
@@ -694,6 +782,23 @@ impl eframe::App for App {
                         let (pos, avg) = self.positions.get(&m.symbol).copied().unwrap_or((0.0, 0.0));
                         OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg }
                     };
+                    let mut bracket_confirm: Option<(Draft, f64)> = None;
+                    let trade_env = {
+                        let o = &self.cfg.orders;
+                        let held = self.positions.get(&self.market.symbol).map(|p| p.0).unwrap_or(0.0);
+                        let blocked = if !live {
+                            Some("Connect to TWS first".to_string())
+                        } else if !o.enabled {
+                            Some("Order entry is off (Settings > Orders)".to_string())
+                        } else if self.cfg.paper_only && !self.cfg.is_paper_port() {
+                            Some("Paper-only mode is on but the port is not a paper port".to_string())
+                        } else if self.trade.draft.as_ref().is_some_and(|d| d.side == Side::Sell) && !o.allow_short && held < 1.0 {
+                            Some("Short selling is off (Settings > Orders): a sell bracket would open a short".to_string())
+                        } else {
+                            None
+                        };
+                        TradeEnv { risk: o.risk_dollars, max_shares: o.max_shares, max_dollars: o.max_dollars, blocked }
+                    };
                     let mut order_act: Option<OrderAction> = None;
                     let mut save_orders_cfg = false;
                     let tape_data: Option<Vec<(f64, f64, TapeSide)>> =
@@ -701,11 +806,14 @@ impl eframe::App for App {
                     let mut ctl_annots = self.annots.entry(symbol.clone()).or_default();
                     // Row 1: 1m 48% | 5m 26% | 1D 26%
                     row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
-                        let mut ctl = ChartCtl { views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
+                        let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
                         let o = chart_card(ui, i, tfs[i], &symbol, charts[i], &note, &typing, &mut ctl);
                         picked[i] = o.picked;
                         hover |= o.hovered;
                         annots_changed |= o.annots_changed;
+                        if o.confirm.is_some() {
+                            bracket_confirm = o.confirm;
+                        }
                     });
                     // Drag the strip between the two rows to change their heights.
                     let (strip, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), gap), Sense::drag());
@@ -716,11 +824,14 @@ impl eframe::App for App {
                     // Row 2: 10s 48% | depth 38% | T&S 14%
                     row(ui, "mid", mid_h, &mut self.layout.mid_cols, |ui, i| match i {
                         0 => {
-                            let mut ctl = ChartCtl { views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
+                            let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
                             let o = chart_card(ui, 3, tfs[3], &symbol, charts[3], &note, &typing, &mut ctl);
                             picked[3] = o.picked;
                             hover |= o.hovered;
                             annots_changed |= o.annots_changed;
+                            if o.confirm.is_some() {
+                                bracket_confirm = o.confirm;
+                            }
                         }
                         1 => {
                             depth(ui, depth_data.as_ref(), &symbol, 215.0);
@@ -730,11 +841,14 @@ impl eframe::App for App {
                         }
                         _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
                     });
-                    (picked, hover, annots_changed, order_act, save_orders_cfg)
+                    (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm)
                 }).inner;
                 self.chart_hover = hover;
                 if let Some(a) = order_act {
                     self.order_action(a);
+                }
+                if let Some((d, qty)) = bracket_confirm {
+                    self.send_bracket(d, qty);
                 }
                 if save_orders_cfg {
                     let _ = self.cfg.save();
@@ -872,7 +986,11 @@ impl App {
             kv(ui, "REALIZED", &s, c);
             let (s, c) = money(self.acct.unrealized);
             kv(ui, "UNREALIZED", &s, c);
-            kv(ui, "COMMISSIONS", "-", MUTED);
+            if self.acct.seen_execs.is_empty() {
+                kv(ui, "COMMISSIONS", "$0.00", MUTED);
+            } else {
+                kv(ui, "COMMISSIONS", &format!("-${:.2}", self.acct.commissions), AMBER);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Settings").clicked() {
                     self.edit = self.cfg.clone();
@@ -1015,10 +1133,14 @@ impl App {
                         ui.add(egui::DragValue::new(&mut self.edit.orders.max_dollars).range(10.0..=1e7).speed(100.0));
                         ui.label("price buffer $");
                         ui.add(egui::DragValue::new(&mut self.edit.orders.offset).range(0.0..=1.0).speed(0.005));
+                        ui.label("risk per bracket $");
+                        ui.add(egui::DragValue::new(&mut self.edit.orders.risk_dollars).range(1.0..=1e5).speed(5.0));
+                        ui.label("stop slack $");
+                        ui.add(egui::DragValue::new(&mut self.edit.orders.stop_slack).range(0.0..=1.0).speed(0.005));
                     });
                     ui.end_row();
                     ui.label("");
-                    ui.label(RichText::new("Orders are limit orders sent to the connected account: a buy at the ask plus the buffer, a sell at the bid minus it. Test on the paper account first. Hotkeys: F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel.").size(12.0).color(MUTED));
+                    ui.label(RichText::new("Orders are limit orders sent to the connected account: a buy at the ask plus the buffer, a sell at the bid minus it. Test on the paper account first. Hotkeys: F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel. Chart orders: Ctrl+B (buy) or Ctrl+Shift+S (sell), click a price on a chart, drag the entry, stop and target lines, press Confirm. Shares = risk per bracket / stop distance. The stop is a stop-limit whose limit is the stop slack beyond the stop.").size(12.0).color(MUTED));
                     ui.end_row();
                     ui.label("Score weights");
                     ui.horizontal(|ui| {
@@ -1097,16 +1219,18 @@ impl App {
             ui.selectable_value(&mut self.tab, BottomTab::Orders, "Orders");
             ui.selectable_value(&mut self.tab, BottomTab::Positions, "Open positions");
             ui.selectable_value(&mut self.tab, BottomTab::Log, "Log");
-            if self.tab != BottomTab::Log {
-                ui.label(RichText::new("no order or position data yet").size(11.0).color(MUTED));
+            if self.tab == BottomTab::Orders {
+                let open = self.orders.iter().filter(|o| o.open).count();
+                ui.label(RichText::new(format!("{open} working, {} total today", self.orders.len())).size(11.0).color(MUTED));
+            } else if self.tab == BottomTab::Positions {
+                ui.label(RichText::new(format!("{} open", self.positions.len())).size(11.0).color(MUTED));
             } else {
                 ui.label(RichText::new(format!("{} messages", self.log.len())).size(11.0).color(MUTED));
             }
         });
         ui.separator();
-        let cols: &[&str] = match self.tab {
-            BottomTab::Orders => &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "STATUS"],
-            BottomTab::Positions => &["SYMBOL", "SIDE", "QTY", "AVG", "LAST", "STOP", "TARGET", "P&L"],
+        let font = mono(14.0);
+        match self.tab {
             BottomTab::Log => {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
                     if self.log.is_empty() {
@@ -1117,15 +1241,128 @@ impl App {
                         ui.add(egui::Label::new(RichText::new(l).font(mono(14.0)).color(if bad { AMBER } else { TEXT })).wrap());
                     }
                 });
-                return;
             }
-        };
-        ui.horizontal(|ui| {
-            for c in cols {
-                ui.add_sized([90.0, 16.0], egui::Label::new(RichText::new(*c).size(11.0).color(MUTED)));
+            BottomTab::Orders => {
+                let widths = [92.0, 80.0, 60.0, 120.0, 90.0, 90.0, 120.0, 110.0];
+                let mut cancel: Option<String> = None;
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    grid_row(ui, &widths, &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "FILLED", "STATUS"].map(|c| (c.to_string(), MUTED)), 11.0, None);
+                    if self.orders.is_empty() {
+                        ui.label(RichText::new("No orders yet. Orders you place from this app, or in TWS, appear here.").font(font.clone()).color(MUTED));
+                    }
+                    for o in self.orders.iter().rev() {
+                        let side_c = if o.side == "BUY" { GREEN } else if o.side == "SELL" { RED } else { TEXT };
+                        let stat_c = match o.status.as_str() {
+                            "Filled" => GREEN,
+                            "Cancelled" | "ApiCancelled" | "Inactive" | "Rejected" => RED,
+                            _ => AMBER,
+                        };
+                        let price = match (o.limit, o.avg) {
+                            (Some(l), _) => fmt_price(l),
+                            (None, Some(a)) => fmt_price(a),
+                            _ => "-".into(),
+                        };
+                        let filled = if o.filled > 0.0 {
+                            match o.avg {
+                                Some(a) => format!("{} @ {}", fmt_size(o.filled), fmt_price(a)),
+                                None => fmt_size(o.filled),
+                            }
+                        } else {
+                            "-".into()
+                        };
+                        let cells = [
+                            (crate::timefmt::et_hms(o.time), MUTED),
+                            (o.symbol.clone(), TEXT),
+                            (o.side.clone(), side_c),
+                            (o.kind.clone(), TEXT),
+                            (fmt_size(o.qty), TEXT),
+                            (price, TEXT),
+                            (filled, TEXT),
+                            (o.status.clone(), stat_c),
+                        ];
+                        let c = grid_row(ui, &widths, &cells, 14.0, if o.open { Some("Cancel") } else { None });
+                        if c {
+                            cancel = Some(o.symbol.clone());
+                        }
+                    }
+                });
+                if let Some(sym) = cancel {
+                    if let Some(h) = &self.handle {
+                        let _ = h.commands.send(crate::broker::Command::CancelOrders(sym));
+                    }
+                }
             }
-        });
+            BottomTab::Positions => {
+                let widths = [90.0, 70.0, 90.0, 90.0, 90.0, 110.0, 80.0, 80.0];
+                let mut rows: Vec<(String, f64, f64, f64)> = self
+                    .positions
+                    .iter()
+                    .map(|(sym, &(qty, avg))| {
+                        let last = if *sym == self.market.symbol { self.market.last } else { None }
+                            .or_else(|| self.scanner.quote(sym).map(|q| q.last))
+                            .filter(|p| *p > 0.0)
+                            .unwrap_or(avg);
+                        (sym.clone(), qty, avg, last)
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut sell_all: Option<String> = None;
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    grid_row(ui, &widths, &["SYMBOL", "SIDE", "QTY", "AVG", "LAST", "P&L", "P&L %", "STOP/TARGET"].map(|c| (c.to_string(), MUTED)), 11.0, None);
+                    if rows.is_empty() {
+                        ui.label(RichText::new("No open positions.").font(font.clone()).color(MUTED));
+                    }
+                    for (sym, qty, avg, last) in &rows {
+                        let pnl = (last - avg) * qty;
+                        let pct = if *avg > 0.0 { (last / avg - 1.0) * 100.0 * qty.signum() } else { 0.0 };
+                        let c = if pnl > 0.005 { GREEN } else if pnl < -0.005 { RED } else { TEXT };
+                        let cells = [
+                            (sym.clone(), TEXT),
+                            (if *qty > 0.0 { "LONG".to_string() } else { "SHORT".to_string() }, if *qty > 0.0 { GREEN } else { RED }),
+                            (fmt_size(qty.abs()), TEXT),
+                            (fmt_price(*avg), TEXT),
+                            (fmt_price(*last), TEXT),
+                            (format!("{}${:.2}", if pnl < 0.0 { "-" } else { "+" }, pnl.abs()), c),
+                            (format!("{pct:+.1}%"), c),
+                            ("-".to_string(), MUTED),
+                        ];
+                        if grid_row(ui, &widths, &cells, 14.0, Some("Sell all")) {
+                            sell_all = Some(sym.clone());
+                        }
+                    }
+                });
+                if let Some(sym) = sell_all {
+                    if sym == self.market.symbol {
+                        self.ord.request = Some(OrderReq::SellAll);
+                    } else {
+                        self.ord.msg = format!("Open {sym} on a chart first to sell it from the order panel.");
+                        self.log(&format!("ORDER  select {sym} on a chart, then use Sell all in the order panel"));
+                    }
+                }
+            }
+        }
     }
+}
+
+/// One fixed-width row of cells; returns true if the row's button was clicked.
+fn grid_row(ui: &mut Ui, widths: &[f32], cells: &[(String, Color32)], size: f32, button: Option<&str>) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, (t, c)) in cells.iter().enumerate() {
+            let w = widths.get(i).copied().unwrap_or(90.0);
+            let rt = if size >= 14.0 { RichText::new(t).font(mono(size)).color(*c) } else { RichText::new(t).size(size).color(*c) };
+            ui.allocate_ui_with_layout(Vec2::new(w, size + 4.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(Vec2::new(w, size + 4.0));
+                ui.set_max_width(w);
+                ui.add(egui::Label::new(rt).truncate());
+            });
+        }
+        if let Some(b) = button {
+            clicked = ui.small_button(b).clicked();
+        }
+    });
+    clicked
 }
 
 fn title(ui: &mut Ui, text: &str, note: &str) {
@@ -1572,7 +1809,9 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         if let Some((_, p)) = st.pending.clone() {
             // confirmation bar
             let col = if p.side == Side::Buy { GREEN } else { RED };
-            ui.label(RichText::new(format!("Send {} {} {} at {} limit (about ${:.0})?", p.side.word(), p.qty, env.symbol, fmt_price(p.limit), p.notional())).font(mono(14.0)).color(col));
+            let buf = (p.limit - p.reference).abs();
+            let how = if buf > 1e-9 { format!(" ({} {} {})", fmt_price(p.reference), if p.side == Side::Buy { "+" } else { "-" }, fmt_price(buf)) } else { String::new() };
+            ui.label(RichText::new(format!("Send {} {} {} at {} limit{how}, about ${:.0}?", p.side.word(), p.qty, env.symbol, fmt_price(p.limit), p.notional())).font(mono(14.0)).color(col));
             ui.horizontal(|ui| {
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1589,15 +1828,15 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
             let bw = ((ui.available_width() - 6.0) / 2.0).floor();
             ui.horizontal(|ui| {
                 let label = |s: &str, p: &Result<crate::orders::Plan, String>| match p {
-                    Ok(p) => format!("{s} {} @ {}", p.qty, fmt_price(p.limit)),
+                    Ok(p) => format!("{s} {} @ {}", p.qty, fmt_price(p.reference)),
                     Err(_) => s.to_string(),
                 };
                 let b = ui.add_enabled(live_ok, egui::Button::new(RichText::new(label("BUY", &buy)).font(mono(17.0)).color(BG).strong()).fill(GREEN).min_size(Vec2::new(bw, 38.0)));
-                if b.on_hover_text("Buy at the ask (plus the price buffer). F1").clicked() {
+                if b.on_hover_text("Buy at the ask shown. The order is a limit at the ask plus the price buffer below. F1").clicked() {
                     st.request = Some(OrderReq::Buy);
                 }
                 let s = ui.add_enabled(live_ok, egui::Button::new(RichText::new(label("SELL", &sell)).font(mono(17.0)).color(BG).strong()).fill(RED).min_size(Vec2::new(bw, 38.0)));
-                if s.on_hover_text("Sell at the bid (minus the price buffer). F2").clicked() {
+                if s.on_hover_text("Sell at the bid shown. The order is a limit at the bid minus the price buffer below. F2").clicked() {
                     st.request = Some(OrderReq::Sell);
                 }
             });
@@ -1622,6 +1861,10 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
                     *save = true;
                 }
                 if ui.checkbox(&mut cfg.confirm, "Confirm").on_hover_text("Ask before sending (always on for a non-paper port).").changed() {
+                    *save = true;
+                }
+                ui.label(RichText::new("buffer $").size(12.0).color(MUTED));
+                if ui.add(egui::DragValue::new(&mut cfg.offset).range(0.0..=1.0).speed(0.005).fixed_decimals(3)).on_hover_text("How far past the ask (buy) or bid (sell) the limit is set. Also in Settings.").changed() {
                     *save = true;
                 }
             });
