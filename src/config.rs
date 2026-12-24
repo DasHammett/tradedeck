@@ -33,6 +33,8 @@ pub struct Config {
     pub scan_pool: u16,
     /// Burst detector settings.
     pub burst: crate::burst::BurstParams,
+    /// Order entry settings (off by default).
+    pub orders: crate::orders::OrderCfg,
     /// Weight of volume per minute in the final ranking.
     pub scan_vol_weight: f32,
     /// Rows trading less than this many dollars per minute are hidden.
@@ -85,6 +87,7 @@ impl Default for Config {
             scan_show: 10,
             scan_pool: 60,
             burst: crate::burst::BurstParams::default(),
+            orders: crate::orders::OrderCfg::default(),
             scan_vol_weight: 2.0,
             scan_min_dollar_min: 5000.0,
             enrich: true,

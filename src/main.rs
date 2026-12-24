@@ -11,6 +11,7 @@ mod intel;
 mod layout;
 mod market;
 mod model;
+mod orders;
 mod scan;
 mod theme;
 mod timefmt;

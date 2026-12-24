@@ -219,3 +219,6 @@ Scanner capped (scan_show, default 10, max 20), volume-per-minute term and dolla
 
 ## Round 5: bursts
 `src/burst.rs` (detector, tested), Bursts panel, pool of 60 streamed symbols with per-symbol subscribe/unsubscribe and staggered starts, lag log. Next: micro-pullback label (needs 10 s bars from ticks), second scanner with strategy labels (EMA bounce, VWAP breakout, HOD break), optional sound. Sim feed now produces a burst every ~55 s (first at ~50 s).
+
+## Round 6: order entry
+`src/orders.rs` (plan(): marketable limit price, shares/$/fraction sizing, short and size limits; tested), broker `Command::Order / CancelOrders`, order update stream and positions feed, order panel under the depth (`order_entry` in app.rs), hotkeys F1-F5, Settings > Orders. Simulated broker fills orders instantly. NOT TESTED against real TWS: first run on the paper account with 1 share. Next: stops / take-profit and drag-able lines on charts, real Orders/Positions tabs, commissions.

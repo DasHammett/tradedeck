@@ -44,6 +44,10 @@ pub enum BrokerEvent {
     Scan { kind: usize, rows: Vec<ScanRow> },
     /// Price / previous close / volume of a scanner symbol.
     ScanQuote { symbol: String, quote: ScanQuote },
+    /// State of an order placed by this client.
+    OrderStatus { id: i32, symbol: String, status: String, filled: f64, remaining: f64, avg_price: Option<f64>, terminal: bool },
+    /// Shares held in a symbol (0 = flat) and the average cost per share.
+    Position { symbol: String, qty: f64, avg_cost: f64 },
 }
 
 pub enum Command {
@@ -52,6 +56,19 @@ pub enum Command {
     WatchScan(Vec<String>),
     /// Timeframes the charts currently show; only these are downloaded.
     SetTfs(Vec<Tf>),
+    /// Place a limit order.
+    Order(OrderRequest),
+    /// Cancel this client's open orders in a symbol.
+    CancelOrders(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct OrderRequest {
+    pub symbol: String,
+    pub side: crate::orders::Side,
+    pub qty: f64,
+    pub limit: f64,
+    pub ioc: bool,
 }
 
 /// Handle to a running connection. Dropping it asks the workers to stop.
@@ -196,6 +213,14 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
         let (lo, hi, rows) = (cfg.scan_min_price, cfg.scan_max_price, cfg.scan_rows);
         std::thread::spawn(move || scan_feed(&c, &o, k, kind.code, lo, hi, rows, &f));
     }
+    // Order updates and positions of this account.
+    let orders: OrderBook = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    {
+        let (c, o, f, b) = (client.clone(), out.clone(), stop.clone(), orders.clone());
+        std::thread::spawn(move || order_feed(&c, &o, &f, &b));
+        let (c, o, f, a) = (client.clone(), out.clone(), stop.clone(), account.clone());
+        std::thread::spawn(move || position_feed(&c, &o, &f, &a));
+    }
     // One stop flag per watched scanner symbol, so changing the list only starts / stops the difference.
     let mut watched: std::collections::HashMap<String, Arc<AtomicBool>> = std::collections::HashMap::new();
 
@@ -220,6 +245,19 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
                     }
                 }
                 Command::SetSymbol(_) => {}
+                Command::Order(req) => place_order(&client, out, cfg, &account, &orders, &req),
+                Command::CancelOrders(symbol) => {
+                    let ids: Vec<i32> = orders.lock().map(|m| m.iter().filter(|(_, (s, open))| *open && *s == symbol).map(|(id, _)| *id).collect()).unwrap_or_default();
+                    if ids.is_empty() {
+                        out.log(format!("ORDER  no open orders in {symbol} to cancel"));
+                    }
+                    for id in ids {
+                        match client.cancel_order(id) {
+                            Ok(_) => out.log(format!("ORDER  cancel requested for #{id} ({symbol})")),
+                            Err(e) => out.log(format!("ORDER  cancel of #{id} failed: {e}")),
+                        }
+                    }
+                }
                 Command::WatchScan(symbols) => {
                     watched.retain(|sym, flag| {
                         let keep = symbols.contains(sym);
@@ -572,6 +610,95 @@ fn scan_quote_feed(client: &Client, out: &Out, symbol: &str, flags: &Flags) {
     }
 }
 
+/// Order id -> (symbol, still open).
+type OrderBook = Arc<std::sync::Mutex<std::collections::HashMap<i32, (String, bool)>>>;
+
+fn place_order(client: &Client, out: &Out, cfg: &Config, account: &str, book: &OrderBook, req: &OrderRequest) {
+    // Last line of defence: orders only go to the paper port unless paper-only mode was switched off.
+    if cfg.paper_only && !cfg.is_paper_port() {
+        out.log("ORDER  refused: paper-only mode is on but the port is not a paper port");
+        return;
+    }
+    let contract = Contract::stock(&req.symbol).build();
+    let b = client.order(&contract);
+    let b = match req.side {
+        crate::orders::Side::Buy => b.buy(req.qty),
+        crate::orders::Side::Sell => b.sell(req.qty),
+    };
+    let b = b.limit(req.limit).outside_rth().account(account.to_string());
+    let b = if req.ioc { b.time_in_force(ibapi::orders::TimeInForce::ImmediateOrCancel) } else { b.day_order() };
+    match b.submit() {
+        Ok(id) => {
+            if let Ok(mut m) = book.lock() {
+                m.insert(id, (req.symbol.clone(), true));
+            }
+            out.log(format!("ORDER  #{id} {} {} {} @ {} limit{} sent to account {account}", req.side.word(), req.qty, req.symbol, req.limit, if req.ioc { " (IOC)" } else { "" }));
+        }
+        Err(e) => out.log(format!("ORDER  {} {} {} was not sent: {e}", req.side.word(), req.qty, req.symbol)),
+    }
+}
+
+fn order_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, book: &OrderBook) {
+    use ibapi::orders::OrderUpdate;
+    let sub = match client.order_update_stream() {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("Order updates unavailable: {e}"));
+            return;
+        }
+    };
+    while !stop.load(Ordering::SeqCst) {
+        while let Some(item) = sub.try_next() {
+            match item {
+                Ok(SubscriptionItem::Data(OrderUpdate::OrderStatus(st))) => {
+                    let terminal = st.status.is_terminal();
+                    let symbol = match book.lock() {
+                        Ok(mut m) => match m.get_mut(&st.order_id) {
+                            Some(e) => {
+                                e.1 = !terminal;
+                                e.0.clone()
+                            }
+                            None => String::new(),
+                        },
+                        Err(_) => String::new(),
+                    };
+                    out.send(BrokerEvent::OrderStatus { id: st.order_id, symbol, status: format!("{:?}", st.status), filled: st.filled, remaining: st.remaining, avg_price: st.average_fill_price, terminal });
+                }
+                Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(d))) => {
+                    if let Ok(mut m) = book.lock() {
+                        m.entry(d.order.order_id).or_insert((d.contract.symbol.to_string(), true));
+                    }
+                }
+                Ok(SubscriptionItem::Notice(n)) => out.log(format!("ORDER  TWS notice: {n:?}")),
+                Err(e) => out.log(format!("ORDER  update stream: {e}")),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn position_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, account: &str) {
+    use ibapi::accounts::PositionUpdate;
+    let sub = match client.positions() {
+        Ok(s) => s,
+        Err(e) => {
+            out.log(format!("Positions unavailable: {e}"));
+            return;
+        }
+    };
+    while !stop.load(Ordering::SeqCst) {
+        while let Some(item) = sub.try_next() {
+            if let Ok(SubscriptionItem::Data(PositionUpdate::Position(p))) = item {
+                if p.account == account {
+                    out.send(BrokerEvent::Position { symbol: p.contract.symbol.to_string(), qty: p.position, avg_cost: p.average_cost });
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn op(o: &DepthOperation) -> Option<Op> {
     match o {
         DepthOperation::Insert => Some(Op::Insert),
@@ -701,15 +828,36 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
         let mut started = true;
         let mut scan_t = 0u32;
         let mut sim_n = 0u64;
+        let mut sim_order_id = 0i32;
+        let mut sim_pos: std::collections::HashMap<String, (f64, f64)> = std::collections::HashMap::new();
         let mut sim_burst: Option<(usize, u32)> = None;
         let mut sim_px: Vec<f64> = crate::demo::SCAN.iter().map(|(_, chg, _, _)| 2.0 * (1.0 + chg / 100.0)).collect();
         let mut sim_vol: Vec<f64> = crate::demo::SCAN.iter().map(|(_, _, rvol, _)| rvol * 400_000.0).collect();
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         while !stop2.load(Ordering::SeqCst) {
             while let Ok(cmd) = crx.try_recv() {
-                if let Command::SetSymbol(s) = cmd {
-                    symbol = s.trim().to_uppercase();
-                    started = true;
+                match cmd {
+                    Command::SetSymbol(s) => {
+                        symbol = s.trim().to_uppercase();
+                        started = true;
+                    }
+                    // Simulated broker: every order fills at once at its limit price.
+                    Command::Order(req) => {
+                        sim_order_id += 1;
+                        let signed = if req.side == crate::orders::Side::Buy { req.qty } else { -req.qty };
+                        let e = sim_pos.entry(req.symbol.clone()).or_insert((0.0, 0.0));
+                        let new_qty = e.0 + signed;
+                        if signed > 0.0 && new_qty > 0.0 {
+                            e.1 = (e.0 * e.1 + signed * req.limit) / new_qty;
+                        }
+                        e.0 = new_qty;
+                        let (q, a) = *e;
+                        out.log(format!("ORDER  #{sim_order_id} {} {} {} @ {} limit sent (simulated)", req.side.word(), req.qty, req.symbol, req.limit));
+                        out.send(BrokerEvent::OrderStatus { id: sim_order_id, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(req.limit), terminal: true });
+                        out.send(BrokerEvent::Position { symbol: req.symbol, qty: q, avg_cost: a });
+                    }
+                    Command::CancelOrders(sym) => out.log(format!("ORDER  no open orders in {sym} to cancel (simulated)")),
+                    _ => {}
                 }
             }
             if scan_t == 0 {

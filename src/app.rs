@@ -65,6 +65,9 @@ pub struct App {
     scan_view: Vec<crate::scan::Merged>,
     scan_watched: Vec<String>,
     detector: crate::burst::Detector,
+    /// Shares held and average cost per share, by symbol.
+    positions: std::collections::HashMap<String, (f64, f64)>,
+    ord: OrderUi,
     /// Detected bursts, newest first.
     bursts: Vec<crate::burst::Burst>,
     last_refresh: f64,
@@ -105,6 +108,44 @@ impl App {
     }
 
     /// Chart hotkeys: modifier combinations only, so they never clash with typing a ticker.
+    /// F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel this symbol's orders.
+    fn handle_order_keys(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Workspace || self.conn != Conn::On || !self.cfg.orders.enabled {
+            return;
+        }
+        let k = ctx.input(|i| {
+            if i.modifiers.any() {
+                return None;
+            }
+            [(egui::Key::F1, OrderReq::Buy), (egui::Key::F2, OrderReq::Sell), (egui::Key::F3, OrderReq::SellHalf), (egui::Key::F4, OrderReq::SellAll), (egui::Key::F5, OrderReq::Cancel)]
+                .into_iter()
+                .find(|(key, _)| i.key_pressed(*key))
+                .map(|(_, r)| r)
+        });
+        if k.is_some() {
+            self.ord.request = k;
+        }
+    }
+
+    fn order_action(&mut self, a: OrderAction) {
+        let symbol = self.market.symbol.clone();
+        match a {
+            OrderAction::Place(plan) => {
+                let line = format!("ORDER  requested: {} {} {} @ {} limit", plan.side.word(), plan.qty, symbol, plan.limit);
+                self.log(&line);
+                self.ord.status = "sending...".into();
+                if let Some(h) = &self.handle {
+                    let _ = h.commands.send(crate::broker::Command::Order(crate::broker::OrderRequest { symbol, side: plan.side, qty: plan.qty, limit: plan.limit, ioc: self.cfg.orders.ioc }));
+                }
+            }
+            OrderAction::Cancel => {
+                if let Some(h) = &self.handle {
+                    let _ = h.commands.send(crate::broker::Command::CancelOrders(symbol));
+                }
+            }
+        }
+    }
+
     fn handle_chart_keys(&mut self, ctx: &egui::Context, symbol: &str) {
         let (esc, ctrl_h, ctrl_t, ctrl_del) = ctx.input(|i| {
             (
@@ -150,6 +191,8 @@ impl App {
             scan_view: vec![],
             scan_watched: vec![],
             detector: Default::default(),
+            positions: std::collections::HashMap::new(),
+            ord: OrderUi::default(),
             bursts: vec![],
             last_refresh: 0.0,
             typing: String::new(),
@@ -469,6 +512,20 @@ impl App {
                         self.refresh_scan();
                     }
                 }
+                BrokerEvent::Position { symbol, qty, avg_cost } => {
+                    if qty.abs() < 0.5 {
+                        self.positions.remove(&symbol);
+                    } else {
+                        self.positions.insert(symbol, (qty, avg_cost));
+                    }
+                }
+                BrokerEvent::OrderStatus { id, symbol, status, filled, remaining, avg_price, terminal } => {
+                    let avg = avg_price.filter(|p| *p > 0.0).map(|p| format!(" avg {}", fmt_price(p))).unwrap_or_default();
+                    let line = format!("#{id} {symbol} {status}, filled {filled} of {}{avg}", filled + remaining);
+                    self.log(&format!("ORDER  {line}"));
+                    self.ord.status = line;
+                    let _ = terminal;
+                }
                 BrokerEvent::ExchQuote { .. } | BrokerEvent::Bars { .. } | BrokerEvent::Trade { .. } | BrokerEvent::Quote { .. } | BrokerEvent::Depth { .. } => {}
             }
         }
@@ -490,7 +547,13 @@ impl App {
             deltas: [("10s", m.delta(10)), ("1m", m.delta(60)), ("5m", m.delta(300))],
             exchanges: m.depth_exchanges.clone(),
             top_only,
-            position: None,
+            position: self.positions.get(&m.symbol).and_then(|&(qty, avg)| {
+                let px = m.last.or_else(|| m.quote.map(|q| (q.bid + q.ask) / 2.0)).filter(|p| *p > 0.0)?;
+                let long = qty > 0.0;
+                let pnl = (px - avg) * qty;
+                let pct = if avg > 0.0 { (px / avg - 1.0) * 100.0 * if long { 1.0 } else { -1.0 } } else { 0.0 };
+                Some((long, qty.abs() as u32, avg, pnl, pct))
+            }),
         }
     }
 
@@ -531,6 +594,7 @@ impl eframe::App for App {
         self.handle_typing(ctx);
         let sym = if self.conn == Conn::On { self.market.symbol.clone() } else { "ABCD".to_string() };
         self.handle_chart_keys(ctx, &sym);
+        self.handle_order_keys(ctx);
         self.persist_layout(ctx);
         egui::Panel::top("banner")
             .exact_size(64.0)
@@ -593,7 +657,7 @@ impl eframe::App for App {
                 if let Some(st) = egui::containers::panel::PanelState::load(ctx, root.scope_id().with(scan_id)) {
                     self.layout.scanner_w = st.size().x;
                 }
-                let (picked, hover, annots_changed) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
+                let (picked, hover, annots_changed, order_act, save_orders_cfg) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
                     let h = ui.available_height();
                     let gap = 12.0;
                     let top_h = (h * self.layout.top_frac).clamp(100.0, (h - gap - 160.0).max(100.0)).round();
@@ -624,6 +688,14 @@ impl eframe::App for App {
                     let mut hover = false;
                     let mut annots_changed = false;
                     let depth_data = if live { Some(self.depth_view()) } else { None };
+                    let order_env = {
+                        let m = &self.market;
+                        let (bid, ask) = m.quote.map(|q| (q.bid, q.ask)).unwrap_or((0.0, 0.0));
+                        let (pos, avg) = self.positions.get(&m.symbol).copied().unwrap_or((0.0, 0.0));
+                        OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg }
+                    };
+                    let mut order_act: Option<OrderAction> = None;
+                    let mut save_orders_cfg = false;
                     let tape_data: Option<Vec<(f64, f64, TapeSide)>> =
                         if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None };
                     let mut ctl_annots = self.annots.entry(symbol.clone()).or_default();
@@ -650,12 +722,23 @@ impl eframe::App for App {
                             hover |= o.hovered;
                             annots_changed |= o.annots_changed;
                         }
-                        1 => depth(ui, depth_data.as_ref(), &symbol),
+                        1 => {
+                            depth(ui, depth_data.as_ref(), &symbol, 215.0);
+                            if let Some(a) = order_entry(ui, &mut self.ord, &mut self.cfg.orders, &order_env, &mut save_orders_cfg) {
+                                order_act = Some(a);
+                            }
+                        }
                         _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
                     });
-                    (picked, hover, annots_changed)
+                    (picked, hover, annots_changed, order_act, save_orders_cfg)
                 }).inner;
                 self.chart_hover = hover;
+                if let Some(a) = order_act {
+                    self.order_action(a);
+                }
+                if save_orders_cfg {
+                    let _ = self.cfg.save();
+                }
                 if annots_changed {
                     self.save_annotations();
                 }
@@ -916,6 +999,26 @@ impl App {
                         ui.label("repeat after (s)");
                         ui.add(egui::DragValue::new(&mut self.edit.burst.cooldown).range(0.0..=3600.0).speed(1.0));
                     });
+                    ui.end_row();
+                    ui.label("Orders");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.edit.orders.enabled, "enable order entry");
+                        ui.checkbox(&mut self.edit.orders.confirm, "confirm each order");
+                        ui.checkbox(&mut self.edit.orders.allow_short, "allow short selling");
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        ui.label("max shares");
+                        ui.add(egui::DragValue::new(&mut self.edit.orders.max_shares).range(1.0..=1e6).speed(50.0));
+                        ui.label("max $ per order");
+                        ui.add(egui::DragValue::new(&mut self.edit.orders.max_dollars).range(10.0..=1e7).speed(100.0));
+                        ui.label("price buffer $");
+                        ui.add(egui::DragValue::new(&mut self.edit.orders.offset).range(0.0..=1.0).speed(0.005));
+                    });
+                    ui.end_row();
+                    ui.label("");
+                    ui.label(RichText::new("Orders are limit orders sent to the connected account: a buy at the ask plus the buffer, a sell at the bid minus it. Test on the paper account first. Hotkeys: F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel.").size(12.0).color(MUTED));
                     ui.end_row();
                     ui.label("Score weights");
                     ui.horizontal(|ui| {
@@ -1336,6 +1439,243 @@ struct Row {
     exch: String,
 }
 
+#[derive(Default)]
+struct OrderUi {
+    shares_txt: String,
+    dollars_txt: String,
+    inited: bool,
+    /// Why the last click did not place an order.
+    msg: String,
+    /// Latest order status line from TWS.
+    status: String,
+    /// Waiting for confirmation: (symbol, order).
+    pending: Option<(String, crate::orders::Plan)>,
+    /// A button or hotkey was used; handled at the end of the frame.
+    request: Option<OrderReq>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OrderReq {
+    Buy,
+    Sell,
+    SellHalf,
+    SellAll,
+    Cancel,
+}
+
+enum OrderAction {
+    Place(crate::orders::Plan),
+    Cancel,
+}
+
+struct OrderEnv {
+    symbol: String,
+    connected: bool,
+    paper: bool,
+    bid: f64,
+    ask: f64,
+    last: f64,
+    position: f64,
+    avg: f64,
+}
+
+/// "1,000", "$2.5k", "300" -> number of shares or dollars.
+fn parse_amount(t: &str) -> Option<f64> {
+    let t: String = t.trim().chars().filter(|c| !matches!(c, ',' | '$' | ' ')).collect();
+    let (num, mult) = match t.strip_suffix(['k', 'K']) {
+        Some(n) => (n.to_string(), 1000.0),
+        None => (t, 1.0),
+    };
+    num.parse::<f64>().ok().map(|v| v * mult).filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Order entry: size in shares or dollars, buy at the ask / sell at the bid (marketable limit),
+/// sell half or all, cancel. Returns an action when an order should be sent.
+fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg, env: &OrderEnv, save: &mut bool) -> Option<OrderAction> {
+    use crate::orders::{plan, Amount, Side, SizeMode};
+    if !st.inited {
+        st.shares_txt = format!("{}", cfg.shares);
+        st.dollars_txt = format!("{}", cfg.dollars);
+        st.inited = true;
+    }
+    if st.pending.as_ref().is_some_and(|(s, _)| *s != env.symbol) {
+        st.pending = None;
+    }
+    let live_ok = cfg.enabled && env.connected;
+    let confirm = cfg.confirm || !env.paper;
+    let w = ui.available_width();
+    let mut action = None;
+    ui.add_space(4.0);
+    egui::Frame::new().fill(BG).stroke(Stroke::new(1.0, BORDER)).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(8)).show(ui, |ui| {
+        ui.set_width(w - 18.0);
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        // header: title, account kind, position
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("ORDER").size(11.0).color(MUTED).strong());
+            let (t, c) = if env.paper { ("PAPER", GREEN) } else { ("LIVE", RED) };
+            ui.label(RichText::new(format!(" {t} ")).size(11.0).color(c).background_color(c.gamma_multiply(0.22)).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if env.position.abs() >= 0.5 {
+                    let c = if env.position > 0.0 { GREEN } else { RED };
+                    ui.label(RichText::new(format!("{} {} @ {}", if env.position > 0.0 { "LONG" } else { "SHORT" }, env.position.abs(), fmt_price(env.avg))).font(mono(13.0)).color(c));
+                } else {
+                    ui.label(RichText::new("no position").size(12.0).color(MUTED));
+                }
+            });
+        });
+        // size: shares or dollars
+        let mut typed = false;
+        ui.horizontal(|ui| {
+            for (m, label) in [(SizeMode::Shares, "Shares"), (SizeMode::Dollars, "$ amount")] {
+                if ui.selectable_label(cfg.mode == m, RichText::new(label).size(13.0)).clicked() && cfg.mode != m {
+                    cfg.mode = m;
+                    *save = true;
+                }
+            }
+            let (txt, presets): (&mut String, [&str; 4]) = match cfg.mode {
+                SizeMode::Shares => (&mut st.shares_txt, ["100", "200", "500", "1000"]),
+                SizeMode::Dollars => (&mut st.dollars_txt, ["500", "1000", "2500", "5000"]),
+            };
+            let r = ui.add(egui::TextEdit::singleline(txt).font(mono(17.0)).desired_width(96.0).horizontal_align(egui::Align::RIGHT));
+            if r.changed() {
+                typed = true;
+            }
+            for p in presets {
+                if ui.small_button(RichText::new(p).font(mono(13.0))).clicked() {
+                    *txt = p.to_string();
+                    typed = true;
+                }
+            }
+            if r.lost_focus() {
+                typed = true;
+            }
+        });
+        if typed {
+            if let Some(v) = parse_amount(&st.shares_txt) {
+                cfg.shares = v;
+            }
+            if let Some(v) = parse_amount(&st.dollars_txt) {
+                cfg.dollars = v;
+            }
+        }
+        let amount = match cfg.mode {
+            SizeMode::Shares => parse_amount(&st.shares_txt).map(Amount::Shares),
+            SizeMode::Dollars => parse_amount(&st.dollars_txt).map(Amount::Dollars),
+        };
+        let make = |side: Side, amount: Option<Amount>| -> Result<crate::orders::Plan, String> {
+            let a = amount.ok_or_else(|| "Enter an amount".to_string())?;
+            plan(side, a, env.bid, env.ask, env.last, env.position, cfg)
+        };
+        let buy = make(Side::Buy, amount);
+        let sell = make(Side::Sell, amount);
+
+        if let Some((_, p)) = st.pending.clone() {
+            // confirmation bar
+            let col = if p.side == Side::Buy { GREEN } else { RED };
+            ui.label(RichText::new(format!("Send {} {} {} at {} limit (about ${:.0})?", p.side.word(), p.qty, env.symbol, fmt_price(p.limit), p.notional())).font(mono(14.0)).color(col));
+            ui.horizontal(|ui| {
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if ui.add(egui::Button::new(RichText::new("Send  (Enter)").strong().color(BG)).fill(col).min_size(Vec2::new(150.0, 32.0))).clicked() || enter {
+                    action = Some(OrderAction::Place(p.clone()));
+                    st.pending = None;
+                    st.msg.clear();
+                }
+                if ui.add(egui::Button::new("Cancel  (Esc)").min_size(Vec2::new(110.0, 32.0))).clicked() || esc {
+                    st.pending = None;
+                }
+            });
+        } else {
+            let bw = ((ui.available_width() - 6.0) / 2.0).floor();
+            ui.horizontal(|ui| {
+                let label = |s: &str, p: &Result<crate::orders::Plan, String>| match p {
+                    Ok(p) => format!("{s} {} @ {}", p.qty, fmt_price(p.limit)),
+                    Err(_) => s.to_string(),
+                };
+                let b = ui.add_enabled(live_ok, egui::Button::new(RichText::new(label("BUY", &buy)).font(mono(17.0)).color(BG).strong()).fill(GREEN).min_size(Vec2::new(bw, 38.0)));
+                if b.on_hover_text("Buy at the ask (plus the price buffer). F1").clicked() {
+                    st.request = Some(OrderReq::Buy);
+                }
+                let s = ui.add_enabled(live_ok, egui::Button::new(RichText::new(label("SELL", &sell)).font(mono(17.0)).color(BG).strong()).fill(RED).min_size(Vec2::new(bw, 38.0)));
+                if s.on_hover_text("Sell at the bid (minus the price buffer). F2").clicked() {
+                    st.request = Some(OrderReq::Sell);
+                }
+            });
+            ui.horizontal(|ui| {
+                let bw = ((ui.available_width() - 12.0) / 3.0).floor();
+                let has_pos = env.position >= 1.0;
+                if ui.add_enabled(live_ok && has_pos, egui::Button::new(RichText::new("Sell half").size(13.0)).min_size(Vec2::new(bw, 26.0))).on_hover_text("Sell half of the position at the bid. F3").clicked() {
+                    st.request = Some(OrderReq::SellHalf);
+                }
+                if ui.add_enabled(live_ok && has_pos, egui::Button::new(RichText::new("Sell all").size(13.0)).min_size(Vec2::new(bw, 26.0))).on_hover_text("Sell the whole position at the bid. F4").clicked() {
+                    st.request = Some(OrderReq::SellAll);
+                }
+                if ui.add_enabled(live_ok, egui::Button::new(RichText::new("Cancel orders").size(13.0)).min_size(Vec2::new(bw, 26.0))).on_hover_text("Cancel this symbol's open orders. F5").clicked() {
+                    st.request = Some(OrderReq::Cancel);
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut cfg.passive, "Passive").on_hover_text("Join the near side instead of crossing the spread: buy at the bid, sell at the ask.").changed() {
+                    *save = true;
+                }
+                if ui.checkbox(&mut cfg.ioc, "IOC").on_hover_text("Immediate-or-cancel: whatever does not fill at once is cancelled.").changed() {
+                    *save = true;
+                }
+                if ui.checkbox(&mut cfg.confirm, "Confirm").on_hover_text("Ask before sending (always on for a non-paper port).").changed() {
+                    *save = true;
+                }
+            });
+        }
+        // what the next click would do, or why not
+        let note = if !cfg.enabled {
+            Some(("Order entry is off. Turn it on in Settings > Orders (use the paper account first).".to_string(), AMBER))
+        } else if !env.connected {
+            Some(("Connect to TWS to trade.".to_string(), MUTED))
+        } else if !st.msg.is_empty() {
+            Some((st.msg.clone(), AMBER))
+        } else if !st.status.is_empty() {
+            Some((format!("Last order: {}", st.status), MUTED))
+        } else {
+            match &buy {
+                Ok(p) => Some((format!("Buy {} sh, limit {}, about ${:.0}", p.qty, fmt_price(p.limit), p.notional()), MUTED)),
+                Err(e) => Some((e.clone(), MUTED)),
+            }
+        };
+        if let Some((t, c)) = note {
+            ui.add(egui::Label::new(RichText::new(t).size(11.5).color(c)).wrap());
+        }
+        // button / hotkey requests
+        if let Some(r) = st.request.take() {
+            if live_ok && st.pending.is_none() {
+                let res = match r {
+                    OrderReq::Buy => Some(buy.clone()),
+                    OrderReq::Sell => Some(sell.clone()),
+                    OrderReq::SellHalf => Some(plan(Side::Sell, Amount::Fraction(0.5), env.bid, env.ask, env.last, env.position, cfg)),
+                    OrderReq::SellAll => Some(plan(Side::Sell, Amount::Fraction(1.0), env.bid, env.ask, env.last, env.position, cfg)),
+                    OrderReq::Cancel => {
+                        action = Some(OrderAction::Cancel);
+                        st.msg.clear();
+                        None
+                    }
+                };
+                match res {
+                    Some(Ok(p)) => {
+                        st.msg.clear();
+                        if confirm {
+                            st.pending = Some((env.symbol.clone(), p));
+                        } else {
+                            action = Some(OrderAction::Place(p));
+                        }
+                    }
+                    Some(Err(e)) => st.msg = e,
+                    None => {}
+                }
+            }
+        }
+    });
+    action
+}
+
 struct DepthView {
     bids: Vec<Row>, // best first
     asks: Vec<Row>, // best first
@@ -1386,7 +1726,7 @@ fn signed_k(v: f64) -> String {
     }
 }
 
-fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str) {
+fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str, reserve: f32) {
     let demo_view;
     let d = match live {
         Some(d) => d,
@@ -1501,7 +1841,9 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str) {
     ui.allocate_space(Vec2::new(w, 18.0));
 
     let (bt, at) = (level_tints(&d.bids, 0), level_tints(&d.asks, 3));
-    let n = d.bids.len().max(d.asks.len());
+    // leave room below for the order entry panel
+    let fit = ((ui.available_height() - reserve - 24.0) / 30.0).floor().max(3.0) as usize;
+    let n = d.bids.len().max(d.asks.len()).min(fit);
     let row_h = 28.0;
     let top = ui.cursor().min;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, n as f32 * (row_h + 2.0)), Sense::hover());

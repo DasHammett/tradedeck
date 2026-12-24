@@ -160,3 +160,17 @@ A detector watches the live price and volume of every streamed scanner symbol (t
 Each burst is written to the Log tab with the numbers behind it and how long the stock had been on a scan list ("not on any scan list" means the detector found it before IBKR's scans did). The Log also records `SCAN <symbol> first listed in <scan>` the first time a symbol shows up in a scan, so you can compare the two after a session. Click a burst row to load the symbol.
 
 Notes: the pool uses one market-data line per symbol (60 by default, plus the chart symbol's lines); check your account's limit in TWS (Account > Management). `rows per scan` now defaults to 50 (IBKR's maximum); an existing config.json keeps its old value until you change it in Settings.
+
+## Order entry
+
+Under the market depth. **Off by default**: tick Settings > Orders > "enable order entry". Use the paper account first; with "Paper only" on, the program refuses any port except 7497 / 4002.
+
+- Size in **Shares** or **$ amount** (a dollar amount becomes whole shares at the order's price); `1k` and `2.5k` work in the box.
+- **BUY** goes to the ask plus a price buffer (default $0.02, never more than 2 % of the price); **SELL** goes to the bid minus the buffer. These are limit orders ("marketable limits"): they fill like market orders unless the price runs away, they are accepted pre-market (IBKR does not take market orders there), and they cannot fill at a crazy price. Orders are sent for extended hours too.
+- **Sell half**, **Sell all** (the real position from TWS), **Cancel orders** (this client's open orders in the symbol).
+- **Passive**: buy at the bid / sell at the ask instead of crossing the spread. **IOC**: whatever does not fill at once is cancelled. **Confirm**: ask before sending (always on on a non-paper port).
+- Safety: a sell cannot be larger than the position (no accidental short, unless "allow short selling" is ticked), max shares and max dollars per order (defaults 5,000 shares, $10,000), orders on a non-paper port always ask first.
+- Hotkeys: F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel. With Confirm on, Enter sends and Esc cancels.
+- The position banner above the depth now shows the real position and its unrealised P&L. Order status and errors from TWS go to the Log tab (lines starting with `ORDER`).
+
+Not built yet: stop and take-profit orders, dragging order lines on the charts, an Orders / Positions tab filled with real data.
