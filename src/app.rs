@@ -965,7 +965,7 @@ impl eframe::App for App {
                     // Row 1: 1m 48% | 5m 26% | 1D 26%
                     row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
                         if i == 0 {
-                            self.ec1.show(ui, &symbol, charts[0]);
+                            picked[0] = self.ec1.show(ui, &symbol, tfs[0], charts[0]);
                             return;
                         }
                         let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };

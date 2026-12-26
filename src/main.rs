@@ -1,3 +1,5 @@
+// Release builds on Windows are GUI apps: no console window. Debug builds keep it for log output.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
 mod book;
 mod ecchart;
