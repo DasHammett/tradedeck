@@ -230,3 +230,7 @@ Orders tab, Open positions tab and banner commissions are real (broker: OrderInf
 
 ## Round 8
 Buttons show ask/bid. Chart bracket: `chart.rs` (`Draft`, `TradeUi`, `TradeEnv`, `draw_draft`), `broker.rs` (`Command::Bracket`, `place_bracket`: parent LMT + target LMT + stop STP LMT, children linked by parent id, last child transmits). Untested on real TWS: the bracket submission itself and whether children are accepted pre-market. Next: modify stop/target of an open position by dragging (needs order ids of the children kept per symbol, then `place_order` with the same id).
+
+
+## Round 9
+`keymap.rs` (KeyMap, Hotkey, resolve + tests), `orders::EntryKind`, `broker::BracketRequest` now generic (kind, optional target/stop; `place_bracket`), settings split into `page_*` functions in app.rs with `section`/`srow` helpers, hotkey flow in `handle_keymaps` / `complete_keymap` / `key_confirm_box`, chart price capture via `TradeUi.key_wait` and `ChartOut.price_click`. Untested on real TWS: STP, STP LMT and TRAIL parents, bracket children on non-limit parents.

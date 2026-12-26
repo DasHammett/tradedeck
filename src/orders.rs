@@ -90,6 +90,37 @@ impl Plan {
     }
 }
 
+/// What the first order of a ticket is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EntryKind {
+    Limit(f64),
+    /// Stop (market) order: the trigger price.
+    Stop(f64),
+    StopLimit { trigger: f64, limit: f64 },
+    /// Trailing stop: the trailing amount in dollars and the price the stop starts from.
+    Trail { amount: f64, initial: f64 },
+}
+
+impl EntryKind {
+    /// The price the order is built around (for sizing and display).
+    pub fn price(&self) -> f64 {
+        match *self {
+            EntryKind::Limit(p) | EntryKind::Stop(p) => p,
+            EntryKind::StopLimit { limit, .. } => limit,
+            EntryKind::Trail { initial, .. } => initial,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            EntryKind::Limit(_) => "LMT",
+            EntryKind::Stop(_) => "STP",
+            EntryKind::StopLimit { .. } => "STP LMT",
+            EntryKind::Trail { .. } => "TRAIL",
+        }
+    }
+}
+
 /// Smallest price step: a cent from $1 up, a hundredth of a cent below.
 pub fn tick(price: f64) -> f64 {
     if price >= 1.0 { 0.01 } else { 0.0001 }

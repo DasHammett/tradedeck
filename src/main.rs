@@ -8,6 +8,7 @@ mod config;
 mod demo;
 mod enrich;
 mod intel;
+mod keymap;
 mod layout;
 mod market;
 mod model;

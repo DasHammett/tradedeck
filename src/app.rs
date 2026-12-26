@@ -13,6 +13,29 @@ use eframe::egui;
 use egui::{Align2, FontId, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 #[derive(PartialEq, Clone, Copy)]
+enum SettingsPage {
+    Connection,
+    MarketData,
+    Scanner,
+    Bursts,
+    Orders,
+    Keymaps,
+    Interface,
+}
+
+impl SettingsPage {
+    const ALL: [(SettingsPage, &'static str); 7] = [
+        (SettingsPage::Connection, "Connection"),
+        (SettingsPage::MarketData, "Market data"),
+        (SettingsPage::Scanner, "Scanner"),
+        (SettingsPage::Bursts, "Bursts"),
+        (SettingsPage::Orders, "Orders"),
+        (SettingsPage::Keymaps, "Keymaps"),
+        (SettingsPage::Interface, "Interface"),
+    ];
+}
+
+#[derive(PartialEq, Clone, Copy)]
 enum Screen {
     Workspace,
     Settings,
@@ -102,6 +125,13 @@ pub struct App {
     tool: Tool,
     pending: Option<Pending>,
     trade: TradeUi,
+    /// A hotkey order waiting for a click on a chart price.
+    key_wait: Option<crate::keymap::KeyMap>,
+    /// A hotkey order waiting for Enter (or Esc): the ticket and its description.
+    key_confirm: Option<(crate::broker::BracketRequest, String)>,
+    /// Settings screen: the open category, and the keymap row whose key is being recorded.
+    settings_page: SettingsPage,
+    recording: Option<usize>,
     scan_info: Vec<crate::intel::RowInfo>,
     enricher: Option<crate::enrich::Enricher>,
     enrich_rx: Option<std::sync::mpsc::Receiver<crate::enrich::Event>>,
@@ -176,11 +206,131 @@ impl App {
                 symbol: d.symbol,
                 side: d.side,
                 qty,
-                entry: d.entry,
-                stop: d.stop,
-                target: d.tp,
+                kind: crate::orders::EntryKind::Limit(d.entry),
+                stop: Some(d.stop),
+                target: Some(d.tp),
                 stop_slack: self.cfg.orders.stop_slack,
             }));
+        }
+    }
+
+    /// Fires the keymap whose key combination was just pressed.
+    fn handle_keymaps(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Workspace || self.cfg.keymaps.is_empty() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let hit = ctx.input(|i| {
+            self.cfg.keymaps.iter().enumerate().find_map(|(n, k)| {
+                if !k.enabled {
+                    return None;
+                }
+                let h = crate::keymap::Hotkey::parse(&k.hotkey)?;
+                (i.key_pressed(h.key) && i.modifiers.ctrl == h.ctrl && i.modifiers.shift == h.shift && i.modifiers.alt == h.alt).then_some(n)
+            })
+        });
+        let Some(n) = hit else { return };
+        let km = self.cfg.keymaps[n].clone();
+        if self.conn != Conn::On || self.market.symbol.is_empty() {
+            self.ord.msg = "Connect to TWS first".into();
+            return;
+        }
+        if !self.cfg.orders.enabled {
+            self.ord.msg = "Order entry is off (Settings > Orders)".into();
+            return;
+        }
+        self.tool = Tool::None;
+        self.pending = None;
+        self.trade.armed = None;
+        self.trade.draft = None;
+        self.key_confirm = None;
+        if km.needs_chart() {
+            self.trade.key_wait = Some(km.name.clone());
+            self.key_wait = Some(km);
+        } else {
+            self.complete_keymap(&km, None);
+        }
+    }
+
+    /// Builds and sends (or asks to confirm) the order of a keymap.
+    fn complete_keymap(&mut self, km: &crate::keymap::KeyMap, chart: Option<f64>) {
+        use crate::orders::SizeMode;
+        let symbol = self.market.symbol.clone();
+        let (bid, ask) = self.market.quote.map(|q| (q.bid, q.ask)).unwrap_or((0.0, 0.0));
+        let quotes = crate::keymap::Quotes { bid, ask, chart };
+        let o = self.cfg.orders.clone();
+        let result = km.resolve(&quotes, o.stop_slack).and_then(|r| {
+            let price = r.kind.price();
+            let held = self.positions.get(&symbol).map(|p| p.0).unwrap_or(0.0);
+            let panel = match o.mode {
+                SizeMode::Shares => (false, o.shares),
+                SizeMode::Dollars => (true, o.dollars),
+            };
+            let qty = km.quantity(price, panel, held);
+            if qty < 1.0 {
+                return Err(if km.size == crate::keymap::SizeKind::Percent { "No position to size from".to_string() } else { "Size is less than one share".to_string() });
+            }
+            if qty > o.max_shares || qty * price > o.max_dollars * 1.0001 {
+                return Err(format!("{qty} shares at {price:.2} is over the size limits (Settings > Orders)"));
+            }
+            if r.side == Side::Sell && !o.allow_short && held < qty {
+                return Err("Short selling is off and the position is smaller than the order".to_string());
+            }
+            Ok((r, qty))
+        });
+        match result {
+            Err(e) => {
+                self.ord.msg = format!("{}: {e}", km.name);
+                self.log(&format!("ORDER  {}: {e}", km.name));
+            }
+            Ok((r, qty)) => {
+                let req = crate::broker::BracketRequest { symbol: symbol.clone(), side: r.side, qty, kind: r.kind, target: r.take_profit, stop: r.stop_loss, stop_slack: o.stop_slack };
+                let text = format!("{} ({}): {} {qty} {symbol} {}", km.name, km.hotkey, r.side.word(), r.describe());
+                if o.confirm || !self.cfg.is_paper_port() {
+                    self.key_confirm = Some((req, text));
+                } else {
+                    self.send_keymap(req, text);
+                }
+            }
+        }
+    }
+
+    fn send_keymap(&mut self, req: crate::broker::BracketRequest, text: String) {
+        self.log(&format!("ORDER  requested: {text}"));
+        self.ord.status = "sending...".into();
+        self.ord.msg.clear();
+        if let Some(h) = &self.handle {
+            let _ = h.commands.send(crate::broker::Command::Bracket(req));
+        }
+    }
+
+    /// The confirmation box for a hotkey order.
+    fn key_confirm_box(&mut self, ctx: &egui::Context) {
+        let Some((req, text)) = self.key_confirm.clone() else { return };
+        let col = if req.side == Side::Buy { GREEN } else { RED };
+        let (enter, esc) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        let mut send = enter;
+        let mut cancel = esc;
+        egui::Area::new(egui::Id::new("key_confirm")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -50.0]).show(ctx, |ui| {
+            card_frame().stroke(Stroke::new(1.5, AMBER)).show(ui, |ui| {
+                ui.label(RichText::new("Send this order?").size(12.0).color(MUTED));
+                ui.label(RichText::new(&text).font(mono(15.0)));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Send  (Enter)").strong().color(BG)).fill(col).min_size(Vec2::new(150.0, 32.0))).clicked() {
+                        send = true;
+                    }
+                    if ui.add(egui::Button::new("Cancel  (Esc)").min_size(Vec2::new(110.0, 32.0))).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        });
+        if send {
+            if let Some((req, text)) = self.key_confirm.take() {
+                self.send_keymap(req, text);
+            }
+        } else if cancel {
+            self.key_confirm = None;
         }
     }
 
@@ -252,6 +402,10 @@ impl App {
             tool: Tool::None,
             pending: None,
             trade: TradeUi::default(),
+            key_wait: None,
+            key_confirm: None,
+            settings_page: SettingsPage::Connection,
+            recording: None,
             scan_info: vec![],
             enricher: None,
             enrich_rx: None,
@@ -683,6 +837,7 @@ impl eframe::App for App {
         let sym = if self.conn == Conn::On { self.market.symbol.clone() } else { "ABCD".to_string() };
         self.handle_chart_keys(ctx, &sym);
         self.handle_order_keys(ctx);
+        self.handle_keymaps(ctx);
         self.persist_layout(ctx);
         egui::Panel::top("banner")
             .exact_size(64.0)
@@ -745,7 +900,7 @@ impl eframe::App for App {
                 if let Some(st) = egui::containers::panel::PanelState::load(ctx, root.scope_id().with(scan_id)) {
                     self.layout.scanner_w = st.size().x;
                 }
-                let (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
+                let (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm, price_click) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
                     let h = ui.available_height();
                     let gap = 12.0;
                     let top_h = (h * self.layout.top_frac).clamp(100.0, (h - gap - 160.0).max(100.0)).round();
@@ -783,6 +938,7 @@ impl eframe::App for App {
                         OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg }
                     };
                     let mut bracket_confirm: Option<(Draft, f64)> = None;
+                    let mut price_click: Option<f64> = None;
                     let trade_env = {
                         let o = &self.cfg.orders;
                         let held = self.positions.get(&self.market.symbol).map(|p| p.0).unwrap_or(0.0);
@@ -814,6 +970,7 @@ impl eframe::App for App {
                         if o.confirm.is_some() {
                             bracket_confirm = o.confirm;
                         }
+                        price_click = price_click.or(o.price_click);
                     });
                     // Drag the strip between the two rows to change their heights.
                     let (strip, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), gap), Sense::drag());
@@ -832,6 +989,7 @@ impl eframe::App for App {
                             if o.confirm.is_some() {
                                 bracket_confirm = o.confirm;
                             }
+                            price_click = price_click.or(o.price_click);
                         }
                         1 => {
                             depth(ui, depth_data.as_ref(), &symbol, 215.0);
@@ -841,7 +999,7 @@ impl eframe::App for App {
                         }
                         _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
                     });
-                    (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm)
+                    (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm, price_click)
                 }).inner;
                 self.chart_hover = hover;
                 if let Some(a) = order_act {
@@ -850,6 +1008,16 @@ impl eframe::App for App {
                 if let Some((d, qty)) = bracket_confirm {
                     self.send_bracket(d, qty);
                 }
+                if let Some(px) = price_click {
+                    self.trade.key_wait = None;
+                    if let Some(km) = self.key_wait.take() {
+                        self.complete_keymap(&km, Some(px));
+                    }
+                }
+                if self.trade.key_wait.is_none() {
+                    self.key_wait = None;
+                }
+                self.key_confirm_box(ctx);
                 if save_orders_cfg {
                     let _ = self.cfg.save();
                 }
@@ -867,6 +1035,48 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+/// Ctrl, Shift, Alt and Super are reported as keys of their own; a hotkey is the key pressed with them.
+fn is_modifier_key(k: egui::Key) -> bool {
+    use egui::Key::*;
+    matches!(k, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
+}
+
+fn page_title(ui: &mut Ui, title: &str, text: &str) {
+    ui.label(RichText::new(title).size(24.0).strong());
+    ui.add_space(2.0);
+    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MUTED)).wrap());
+    ui.add_space(14.0);
+}
+
+/// A titled group of rows.
+fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    ui.label(RichText::new(title.to_uppercase()).size(11.0).color(MUTED).strong());
+    ui.add_space(4.0);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+    ui.add_space(14.0);
+}
+
+/// One setting: its name on the left (a short explanation under it), the controls on the right.
+fn srow(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(230.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(230.0);
+            ui.label(RichText::new(label).size(14.0));
+        });
+        add(ui);
+    });
+    if !hint.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(230.0 + ui.spacing().item_spacing.x);
+            ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(MUTED)).wrap());
+        });
+    }
+    ui.add_space(6.0);
 }
 
 fn card_frame() -> egui::Frame {
@@ -1014,201 +1224,487 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.vertical_centered(|ui| {
-            ui.set_max_width(560.0);
-            ui.add_space(20.0);
+        // ---- footer: problems, notes and the buttons
+        egui::Panel::bottom("settings_bar").show_separator_line(true).frame(egui::Frame::new().fill(CARD).inner_margin(Margin::symmetric(18, 10))).show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                let problem = self.edit.problem();
+                let ok = problem.is_none();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new("Save and connect").strong().color(if ok { BG } else { MUTED })).fill(if ok { BLUE } else { BORDER }).min_size(Vec2::new(140.0, 30.0))).clicked() {
+                    self.cfg = self.edit.clone();
+                    self.note = match self.cfg.save() {
+                        Ok(p) => format!("Saved to {}", p.display()),
+                        Err(e) => format!("Could not save: {e}"),
+                    };
+                    self.connect(ctx);
+                    self.screen = Screen::Workspace;
+                }
+                if ui.add_enabled(ok, egui::Button::new("Save").min_size(Vec2::new(80.0, 30.0))).clicked() {
+                    self.cfg = self.edit.clone();
+                    self.note = match self.cfg.save() {
+                        Ok(p) => format!("Saved to {}", p.display()),
+                        Err(e) => format!("Could not save: {e}"),
+                    };
+                }
+                if ui.add(egui::Button::new("Back").min_size(Vec2::new(80.0, 30.0))).on_hover_text("Leave without saving").clicked() {
+                    self.edit = self.cfg.clone();
+                    self.recording = None;
+                    self.screen = Screen::Workspace;
+                }
+                ui.add_space(8.0);
+                if let Some(p) = problem {
+                    ui.colored_label(RED, p);
+                } else if let Conn::Failed(m) = &self.conn {
+                    ui.colored_label(RED, m);
+                } else if self.edit != self.cfg {
+                    ui.label(RichText::new("Unsaved changes").color(AMBER));
+                } else if !self.note.is_empty() {
+                    ui.label(RichText::new(&self.note).size(12.0).color(MUTED));
+                }
+            });
+        });
+
+        // ---- category list
+        egui::Panel::left("settings_nav").exact_size(210.0).show_separator_line(true).frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(10, 14))).show_inside(ui, |ui| {
+            ui.label(RichText::new("SETTINGS").size(11.0).color(MUTED).strong());
+            ui.add_space(8.0);
+            for (page, label) in SettingsPage::ALL {
+                let on = self.settings_page == page;
+                let text = RichText::new(label).size(15.0).color(if on { TEXT } else { MUTED });
+                let b = egui::Button::new(text).fill(if on { CARD } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { BORDER } else { Color32::TRANSPARENT })).min_size(Vec2::new(ui.available_width(), 34.0));
+                let r = ui.add(b);
+                if page == SettingsPage::Keymaps && !self.edit.keymaps.is_empty() {
+                    ui.painter().text(r.rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, self.edit.keymaps.len().to_string(), mono(12.0), MUTED);
+                }
+                if r.clicked() {
+                    self.settings_page = page;
+                    self.recording = None;
+                }
+            }
+        });
+
+        // ---- the open category
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(26, 18))).show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(820.0);
+                match self.settings_page {
+                    SettingsPage::Connection => self.page_connection(ui),
+                    SettingsPage::MarketData => self.page_market(ui),
+                    SettingsPage::Scanner => self.page_scanner(ui),
+                    SettingsPage::Bursts => self.page_bursts(ui),
+                    SettingsPage::Orders => self.page_orders(ui),
+                    SettingsPage::Keymaps => self.page_keymaps(ui, ctx),
+                    SettingsPage::Interface => self.page_interface(ui),
+                }
+                ui.add_space(20.0);
+            });
+        });
+    }
+
+    fn page_connection(&mut self, ui: &mut Ui) {
+        page_title(ui, "Connection", "TWS or IB Gateway must be running, with Edit > Global Configuration > API > Settings > \"Enable ActiveX and Socket Clients\" ticked.");
+        section(ui, "TWS", |ui| {
+            srow(ui, "Preset", "", |ui| {
+                for (label, port, _) in PRESETS {
+                    if ui.selectable_label(self.edit.port == *port, *label).clicked() {
+                        self.edit.port = *port;
+                    }
+                }
+            });
+            srow(ui, "Host", "", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.edit.host).desired_width(200.0));
+            });
+            srow(ui, "Port", "", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.port).range(1..=65535));
+            });
+            srow(ui, "Client ID", "Each program connected to TWS needs its own number.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.client_id).range(0..=999));
+            });
+            srow(ui, "Account", "Empty means the first account TWS reports.", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.edit.account).hint_text("first account").desired_width(160.0));
+                if !self.known_accounts.is_empty() {
+                    egui::ComboBox::from_id_salt("acct").selected_text("pick").show_ui(ui, |ui| {
+                        for a in self.known_accounts.clone() {
+                            ui.selectable_value(&mut self.edit.account, a.clone(), a);
+                        }
+                    });
+                }
+            });
+        });
+        section(ui, "Safety and startup", |ui| {
+            srow(ui, "Paper only", "Refuses to connect to a port that is not a paper port (7497 or 4002).", |ui| {
+                ui.checkbox(&mut self.edit.paper_only, "on");
+            });
+            srow(ui, "Connect at start", "", |ui| {
+                ui.checkbox(&mut self.edit.auto_connect, "connect when the app starts");
+            });
+        });
+        if !self.log.is_empty() {
+            section(ui, "Connection log", |ui| {
+                egui::ScrollArea::vertical().max_height(160.0).stick_to_bottom(true).show(ui, |ui| {
+                    for l in &self.log {
+                        ui.label(RichText::new(l).font(mono(12.0)).color(MUTED));
+                    }
+                });
+            });
+        }
+    }
+
+    fn page_market(&mut self, ui: &mut Ui) {
+        page_title(ui, "Market data", "What is streamed and where the extra scanner columns come from.");
+        section(ui, "Streaming", |ui| {
+            srow(ui, "Start symbol", "The symbol shown after connecting.", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.edit.symbol).desired_width(100.0));
+            });
+            srow(ui, "Data type", "", |ui| {
+                egui::ComboBox::from_id_salt("kind").selected_text(self.edit.data_kind.label()).show_ui(ui, |ui| {
+                    for k in DataKind::ALL {
+                        ui.selectable_value(&mut self.edit.data_kind, k, k.label());
+                    }
+                });
+            });
+            srow(ui, "History", "", |ui| {
+                ui.checkbox(&mut self.edit.extended_hours, "include pre-market and after-hours");
+            });
+        });
+        section(ui, "Scanner columns (SEC and FINRA)", |ui| {
+            srow(ui, "Fetch", "FLOAT, MCAP, SQZ and INTEL come from public SEC and FINRA data.", |ui| {
+                ui.checkbox(&mut self.edit.enrich, "add the extra columns");
+            });
+            srow(ui, "SEC contact e-mail", "The SEC requires a real contact address in each request.", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.edit.sec_contact).hint_text("you@example.com").desired_width(300.0));
+            });
+        });
+    }
+
+    fn page_scanner(&mut self, ui: &mut Ui) {
+        page_title(ui, "Scanner", "How the merged list is built from the IBKR scans.");
+        section(ui, "IBKR scans", |ui| {
+            srow(ui, "Price range", "Applied by IBKR on the last price.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.scan_min_price).range(0.0..=1000.0).speed(0.1).prefix("$"));
+                ui.label("to");
+                ui.add(egui::DragValue::new(&mut self.edit.scan_max_price).range(0.0..=10000.0).speed(0.5).prefix("$"));
+            });
+            srow(ui, "Rows per scan", "IBKR returns at most 50.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.scan_rows).range(5..=50));
+            });
+            srow(ui, "Score weights", "One weight per scan: gainers, 3-min volume, hot by volume, gap, halted.", |ui| {
+                for (k, kind) in crate::scan::KINDS.iter().enumerate() {
+                    ui.label(RichText::new(kind.tag).size(11.0).color(MUTED));
+                    ui.add(egui::DragValue::new(&mut self.edit.scan_weights[k]).range(0.0..=5.0).speed(0.05));
+                }
+            });
+        });
+        section(ui, "The list you see", |ui| {
+            srow(ui, "Rows shown", "", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.scan_show).range(5..=20));
+            });
+            srow(ui, "Symbols with live quotes", "Also the pool the burst detector watches.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.scan_pool).range(20..=80));
+            });
+            srow(ui, "Volume per minute weight", "Higher puts fast-trading symbols first.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.scan_vol_weight).range(0.0..=10.0).speed(0.05));
+            });
+            srow(ui, "Minimum $ per minute", "Rows trading less than this are hidden.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.scan_min_dollar_min).range(0.0..=1_000_000.0).speed(100.0));
+            });
+        });
+    }
+
+    fn page_bursts(&mut self, ui: &mut Ui) {
+        page_title(ui, "Bursts", "Flags a symbol that moves and trades unusually fast, ahead of the IBKR scanner.");
+        section(ui, "Detector", |ui| {
+            srow(ui, "Detect bursts", "", |ui| {
+                ui.checkbox(&mut self.edit.burst.enabled, "on");
+            });
+            srow(ui, "Price move", "Percent in the last minute, and how many times its typical move.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.burst.move_pct).range(0.1..=50.0).speed(0.1).suffix(" %"));
+                ui.label("and");
+                ui.add(egui::DragValue::new(&mut self.edit.burst.move_mult).range(0.0..=20.0).speed(0.1).suffix(" x typical"));
+            });
+            srow(ui, "Volume", "Times the recent per-minute volume.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.burst.vol_mult).range(0.0..=100.0).speed(0.1).suffix(" x"));
+            });
+            srow(ui, "Minimum traded (60 s)", "Shares and dollars.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.burst.min_shares).range(0.0..=1e7).speed(100.0).suffix(" sh"));
+                ui.add(egui::DragValue::new(&mut self.edit.burst.min_dollars).range(0.0..=1e8).speed(500.0).prefix("$"));
+            });
+        });
+        section(ui, "Which symbols", |ui| {
+            srow(ui, "Price range", "", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.burst.price_min).range(0.0..=1000.0).speed(0.1).prefix("$"));
+                ui.label("to");
+                ui.add(egui::DragValue::new(&mut self.edit.burst.price_max).range(0.0..=10000.0).speed(0.5).prefix("$"));
+            });
+            srow(ui, "Maximum float", "0 means any.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.burst.float_max).range(0.0..=1e10).speed(100_000.0));
+            });
+            srow(ui, "Repeat after", "Seconds before the same symbol can be flagged again.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.burst.cooldown).range(0.0..=3600.0).speed(1.0).suffix(" s"));
+            });
+        });
+    }
+
+    fn page_orders(&mut self, ui: &mut Ui) {
+        page_title(ui, "Orders", "Orders go to the connected account. Test on the paper account first.");
+        section(ui, "Order entry", |ui| {
+            srow(ui, "Order entry", "Off until you tick this. Nothing can be sent while it is off.", |ui| {
+                ui.checkbox(&mut self.edit.orders.enabled, "enabled");
+            });
+            srow(ui, "Confirm each order", "Always on for a port that is not a paper port.", |ui| {
+                ui.checkbox(&mut self.edit.orders.confirm, "ask before sending");
+            });
+            srow(ui, "Short selling", "Lets a sell be larger than the position.", |ui| {
+                ui.checkbox(&mut self.edit.orders.allow_short, "allow");
+            });
+        });
+        section(ui, "Limits", |ui| {
+            srow(ui, "Maximum shares", "Per order.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.orders.max_shares).range(1.0..=1e6).speed(50.0));
+            });
+            srow(ui, "Maximum dollars", "Per order.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.orders.max_dollars).range(10.0..=1e7).speed(100.0).prefix("$"));
+            });
+        });
+        section(ui, "Buy and sell buttons", |ui| {
+            srow(ui, "Price buffer", "BUY sends a limit at the ask plus this, SELL at the bid minus it (F1, F2).", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.orders.offset).range(0.0..=1.0).speed(0.005).prefix("$").fixed_decimals(3));
+            });
+            srow(ui, "Passive", "Join the near side instead of crossing the spread.", |ui| {
+                ui.checkbox(&mut self.edit.orders.passive, "buy at the bid, sell at the ask");
+            });
+            srow(ui, "Immediate or cancel", "Instead of a day order.", |ui| {
+                ui.checkbox(&mut self.edit.orders.ioc, "IOC");
+            });
+        });
+        section(ui, "Chart brackets", |ui| {
+            srow(ui, "Risk per bracket", "Shares = this divided by the distance from entry to stop.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.orders.risk_dollars).range(1.0..=1e5).speed(5.0).prefix("$"));
+            });
+            srow(ui, "Stop slack", "Stops are stop-limits (market stops are not accepted outside regular hours). The limit sits this far beyond the stop.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.orders.stop_slack).range(0.0..=1.0).speed(0.005).prefix("$").fixed_decimals(3));
+            });
+        });
+        section(ui, "Built-in keys", |ui| {
+            for (k, d) in [("F1 / F2", "Buy / sell with the order panel size"), ("F3 / F4", "Sell half / sell all"), ("F5", "Cancel this symbol's open orders"), ("Ctrl+B / Ctrl+Shift+S", "Lay out a buy / sell bracket on a chart"), ("Ctrl+H / Ctrl+T / Ctrl+Delete", "Level, trend line, clear drawings")] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([210.0, 18.0], egui::Label::new(RichText::new(k).font(mono(13.0))));
+                    ui.label(RichText::new(d).size(12.0).color(MUTED));
+                });
+            }
+        });
+    }
+
+    fn page_keymaps(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        page_title(ui, "Keymaps", "A key that places an order. Keys need Ctrl or Alt, or be a function key: plain letters type a ticker.");
+
+        // Recording: the next key combination pressed becomes the hotkey.
+        if let Some(i) = self.recording {
+            let got = ctx.input(|inp| {
+                inp.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if !is_modifier_key(*key) => Some((*key, *modifiers)),
+                    _ => None,
+                })
+            });
+            if let Some((key, m)) = got {
+                if key == egui::Key::Escape {
+                    self.recording = None;
+                } else {
+                    let h = crate::keymap::Hotkey { ctrl: m.ctrl, shift: m.shift, alt: m.alt, key };
+                    match h.problem() {
+                        Some(why) => self.note = format!("{}: {why}", h.text()),
+                        None => {
+                            if let Some(k) = self.edit.keymaps.get_mut(i) {
+                                k.hotkey = h.text();
+                            }
+                            self.note.clear();
+                            self.recording = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        use crate::keymap::{Kind, Source};
+        let mut remove: Option<usize> = None;
+        let mut duplicate: Option<usize> = None;
+        for i in 0..self.edit.keymaps.len() {
+            let recording = self.recording == Some(i);
+            let mut start_rec = false;
+            let hk_problem = {
+                let k = &self.edit.keymaps[i];
+                if k.hotkey.is_empty() {
+                    Some("no key yet".to_string())
+                } else {
+                    crate::keymap::Hotkey::parse(&k.hotkey).map_or(Some("not a valid key".to_string()), |h| h.problem())
+                }
+            };
             card_frame().show(ui, |ui| {
-                ui.set_width(540.0);
-                ui.label(RichText::new("TWS connection").size(18.0).strong());
-                ui.label(RichText::new("TWS or IB Gateway must be running, with Edit > Global Configuration > API > Settings > \"Enable ActiveX and Socket Clients\" ticked.").size(12.0).color(MUTED));
-                ui.add_space(10.0);
-                egui::Grid::new("cfg").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                    ui.label("Preset");
+                ui.set_width(ui.available_width());
+                let k = &mut self.edit.keymaps[i];
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut k.enabled, "").on_hover_text("Turn this keymap on or off");
+                    ui.add(egui::TextEdit::singleline(&mut k.name).desired_width(170.0));
+                    let key_text = if recording {
+                        RichText::new("press the keys...").font(mono(14.0)).color(AMBER)
+                    } else if k.hotkey.is_empty() {
+                        RichText::new("no key").font(mono(14.0)).color(MUTED)
+                    } else {
+                        RichText::new(&k.hotkey).font(mono(14.0)).color(BLUE)
+                    };
+                    ui.add_sized([170.0, 24.0], egui::Label::new(key_text));
+                    if ui.add(egui::Button::new(if recording { "Cancel" } else { "Record key" }).min_size(Vec2::new(90.0, 26.0))).on_hover_text("Click, then press the key combination (Esc cancels)").clicked() {
+                        start_rec = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Delete").clicked() {
+                            remove = Some(i);
+                        }
+                        if ui.button("Copy").clicked() {
+                            duplicate = Some(i);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::Grid::new(("km", i)).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Side").color(MUTED));
                     ui.horizontal(|ui| {
-                        for (label, port, _) in PRESETS {
-                            if ui.selectable_label(self.edit.port == *port, *label).clicked() {
-                                self.edit.port = *port;
+                        for (s, c) in [(Side::Buy, GREEN), (Side::Sell, RED)] {
+                            let on = k.side == s;
+                            let b = egui::Button::new(RichText::new(s.word()).color(if on { BG } else { c })).fill(if on { c } else { c.gamma_multiply(0.12) }).stroke(Stroke::new(1.0, c)).min_size(Vec2::new(70.0, 24.0));
+                            if ui.add(b).clicked() {
+                                k.side = s;
                             }
                         }
                     });
                     ui.end_row();
-                    ui.label("Host");
-                    ui.text_edit_singleline(&mut self.edit.host);
-                    ui.end_row();
-                    ui.label("Port");
-                    ui.add(egui::DragValue::new(&mut self.edit.port).range(1..=65535));
-                    ui.end_row();
-                    ui.label("Client ID");
-                    ui.add(egui::DragValue::new(&mut self.edit.client_id).range(0..=999));
-                    ui.end_row();
-                    ui.label("Account");
+                    ui.label(RichText::new("Type").color(MUTED));
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.edit.account).hint_text("first account TWS reports"));
-                        if !self.known_accounts.is_empty() {
-                            egui::ComboBox::from_id_salt("acct").selected_text("pick").show_ui(ui, |ui| {
-                                for a in self.known_accounts.clone() {
-                                    ui.selectable_value(&mut self.edit.account, a.clone(), a);
-                                }
-                            });
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Symbol");
-                    ui.text_edit_singleline(&mut self.edit.symbol);
-                    ui.end_row();
-                    ui.label("Market data");
-                    egui::ComboBox::from_id_salt("kind").selected_text(self.edit.data_kind.label()).show_ui(ui, |ui| {
-                        for k in DataKind::ALL {
-                            ui.selectable_value(&mut self.edit.data_kind, k, k.label());
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.edit.extended_hours, "Include pre-market and after-hours in history");
-                    ui.end_row();
-                    ui.label("Scanner price");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_min_price).range(0.0..=1000.0).speed(0.1).prefix("$"));
-                        ui.label("to");
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_max_price).range(0.0..=10000.0).speed(0.5).prefix("$"));
-                        ui.label("rows per scan");
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_rows).range(5..=50));
-                    });
-                    ui.end_row();
-                    ui.label("Scanner list");
-                    ui.horizontal(|ui| {
-                        ui.label("rows shown");
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_show).range(5..=20));
-                        ui.label("volume/min weight");
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_vol_weight).range(0.0..=10.0).speed(0.05));
-                        ui.label("min $ per min");
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_min_dollar_min).range(0.0..=1_000_000.0).speed(100.0));
-                    });
-                    ui.end_row();
-                    ui.label("Bursts");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.edit.burst.enabled, "detect");
-                        ui.label("pool");
-                        ui.add(egui::DragValue::new(&mut self.edit.scan_pool).range(20..=80));
-                        ui.label("move %");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.move_pct).range(0.1..=50.0).speed(0.1));
-                        ui.label("× typical");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.move_mult).range(0.0..=20.0).speed(0.1));
-                        ui.label("volume ×");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.vol_mult).range(0.0..=100.0).speed(0.1));
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    ui.horizontal(|ui| {
-                        ui.label("min shares/60 s");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.min_shares).range(0.0..=1e7).speed(100.0));
-                        ui.label("min $/60 s");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.min_dollars).range(0.0..=1e8).speed(500.0));
-                        ui.label("price");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.price_min).range(0.0..=1000.0).speed(0.1).prefix("$"));
-                        ui.label("to");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.price_max).range(0.0..=10000.0).speed(0.5).prefix("$"));
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    ui.horizontal(|ui| {
-                        ui.label("max float (0 = any)");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.float_max).range(0.0..=1e10).speed(100_000.0));
-                        ui.label("repeat after (s)");
-                        ui.add(egui::DragValue::new(&mut self.edit.burst.cooldown).range(0.0..=3600.0).speed(1.0));
-                    });
-                    ui.end_row();
-                    ui.label("Orders");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.edit.orders.enabled, "enable order entry");
-                        ui.checkbox(&mut self.edit.orders.confirm, "confirm each order");
-                        ui.checkbox(&mut self.edit.orders.allow_short, "allow short selling");
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    ui.horizontal(|ui| {
-                        ui.label("max shares");
-                        ui.add(egui::DragValue::new(&mut self.edit.orders.max_shares).range(1.0..=1e6).speed(50.0));
-                        ui.label("max $ per order");
-                        ui.add(egui::DragValue::new(&mut self.edit.orders.max_dollars).range(10.0..=1e7).speed(100.0));
-                        ui.label("price buffer $");
-                        ui.add(egui::DragValue::new(&mut self.edit.orders.offset).range(0.0..=1.0).speed(0.005));
-                        ui.label("risk per bracket $");
-                        ui.add(egui::DragValue::new(&mut self.edit.orders.risk_dollars).range(1.0..=1e5).speed(5.0));
-                        ui.label("stop slack $");
-                        ui.add(egui::DragValue::new(&mut self.edit.orders.stop_slack).range(0.0..=1.0).speed(0.005));
-                    });
-                    ui.end_row();
-                    ui.label("");
-                    ui.label(RichText::new("Orders are limit orders sent to the connected account: a buy at the ask plus the buffer, a sell at the bid minus it. Test on the paper account first. Hotkeys: F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel. Chart orders: Ctrl+B (buy) or Ctrl+Shift+S (sell), click a price on a chart, drag the entry, stop and target lines, press Confirm. Shares = risk per bracket / stop distance. The stop is a stop-limit whose limit is the stop slack beyond the stop.").size(12.0).color(MUTED));
-                    ui.end_row();
-                    ui.label("Score weights");
-                    ui.horizontal(|ui| {
-                        for (k, kind) in crate::scan::KINDS.iter().enumerate() {
-                            ui.label(RichText::new(kind.tag).size(11.0).color(MUTED));
-                            ui.add(egui::DragValue::new(&mut self.edit.scan_weights[k]).range(0.0..=5.0).speed(0.05));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Scanner data");
-                    ui.checkbox(&mut self.edit.enrich, "Add FLOAT, MCAP, SQZ and INTEL from SEC and FINRA");
-                    ui.end_row();
-                    ui.label("SEC contact e-mail");
-                    ui.add(egui::TextEdit::singleline(&mut self.edit.sec_contact).hint_text("you@example.com (sent to the SEC, required by them)").desired_width(320.0));
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.edit.paper_only, "Paper only (refuse ports other than 7497 / 4002)");
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.edit.auto_connect, "Connect when the app starts");
-                    ui.end_row();
-                });
-                if let Some(p) = self.edit.problem() {
-                    ui.add_space(6.0);
-                    ui.colored_label(RED, p);
-                }
-                if let Conn::Failed(m) = &self.conn {
-                    ui.add_space(6.0);
-                    ui.colored_label(RED, m);
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let ok = self.edit.problem().is_none();
-                    if ui.add_enabled(ok, egui::Button::new("Save and connect")).clicked() {
-                        self.cfg = self.edit.clone();
-                        self.note = match self.cfg.save() {
-                            Ok(p) => format!("Saved to {}", p.display()),
-                            Err(e) => format!("Could not save: {e}"),
+                        egui::ComboBox::from_id_salt(("kmk", i)).selected_text(k.kind.label()).show_ui(ui, |ui| {
+                            for t in Kind::ALL {
+                                ui.selectable_value(&mut k.kind, t, t.label());
+                            }
+                        });
+                        let hint = match k.kind {
+                            Kind::Limit => "limit order",
+                            Kind::Stop => "market stop: IBKR triggers it in regular hours only",
+                            Kind::StopLimit => "stop-limit: also works pre-market; limit is the stop slack beyond the trigger",
+                            Kind::Trail => "trailing stop: IBKR trails it in regular hours only",
                         };
-                        self.connect(ctx);
-                        self.screen = Screen::Workspace;
-                    }
-                    if ui.add_enabled(ok, egui::Button::new("Save")).clicked() {
-                        self.cfg = self.edit.clone();
-                        self.note = match self.cfg.save() {
-                            Ok(p) => format!("Saved to {}", p.display()),
-                            Err(e) => format!("Could not save: {e}"),
-                        };
-                    }
-                    if ui.button("Reset panel sizes").clicked() {
-                        self.layout = Layout::default();
-                        self.layout_gen += 1;
-                    }
-                    if ui.button("Back").clicked() {
-                        self.screen = Screen::Workspace;
+                        ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new(if k.kind == Kind::Trail { "Trailing amount" } else { "Offset" }).color(MUTED));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut k.offset).range(0.0..=1000.0).speed(0.5).suffix(" cents"));
+                        ui.label(RichText::new(if k.side == Side::Buy { "above the price" } else { "below the price" }).size(12.0).color(MUTED));
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Price").color(MUTED));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("kmp", i)).selected_text(k.price.label()).show_ui(ui, |ui| {
+                            for t in Source::ALL {
+                                ui.selectable_value(&mut k.price, t, t.label());
+                            }
+                        });
+                        if k.price == Source::Chart {
+                            ui.label(RichText::new("press the key, then click a price on a chart").size(12.0).color(MUTED));
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Quantity").color(MUTED));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("kmq", i)).selected_text(k.size.label()).show_ui(ui, |ui| {
+                            for t in crate::keymap::SizeKind::ALL {
+                                ui.selectable_value(&mut k.size, t, t.label());
+                            }
+                        });
+                        match k.size {
+                            crate::keymap::SizeKind::Panel => {
+                                ui.label(RichText::new("the shares or $ amount set in the order panel").size(12.0).color(MUTED));
+                            }
+                            crate::keymap::SizeKind::Shares => {
+                                ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=1e6).speed(10.0).suffix(" shares"));
+                            }
+                            crate::keymap::SizeKind::Dollars => {
+                                ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=1e7).speed(50.0).prefix("$"));
+                            }
+                            crate::keymap::SizeKind::Percent => {
+                                ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=100.0).speed(1.0).suffix(" %"));
+                                ui.label(RichText::new("of the open position").size(12.0).color(MUTED));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Bracket").color(MUTED));
+                    ui.checkbox(&mut k.bracket.enabled, "attach take profit and stop loss");
+                    ui.end_row();
+                    if k.bracket.enabled {
+                        ui.label(RichText::new("  Price base").color(MUTED));
+                        egui::ComboBox::from_id_salt(("kmb", i)).selected_text(k.bracket.base.label()).show_ui(ui, |ui| {
+                            for t in Source::ALL {
+                                ui.selectable_value(&mut k.bracket.base, t, t.label());
+                            }
+                        });
+                        ui.end_row();
+                        let (up, down) = if k.side == Side::Buy { ("above", "below") } else { ("below", "above") };
+                        ui.label(RichText::new("  Take profit").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut k.bracket.take_profit).range(0.0..=10000.0).speed(0.5).suffix(" cents"));
+                            ui.label(RichText::new(format!("{up} the base (0 = none)")).size(12.0).color(MUTED));
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("  Stop loss").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut k.bracket.stop_loss).range(0.0..=10000.0).speed(0.5).suffix(" cents"));
+                            ui.label(RichText::new(format!("{down} the base (0 = none)")).size(12.0).color(MUTED));
+                        });
+                        ui.end_row();
                     }
                 });
-                if !self.note.is_empty() {
-                    ui.label(RichText::new(&self.note).size(12.0).color(MUTED));
+                ui.add_space(4.0);
+                ui.label(RichText::new(k.summary()).size(12.0).color(MUTED));
+                if let Some(p) = &hk_problem {
+                    if k.enabled {
+                        ui.label(RichText::new(p).size(12.0).color(if k.hotkey.is_empty() { AMBER } else { RED }));
+                    }
                 }
-                if !self.log.is_empty() {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new("Connection log").size(12.0).color(MUTED));
-                    egui::ScrollArea::vertical().max_height(120.0).stick_to_bottom(true).show(ui, |ui| {
-                        for l in &self.log {
-                            ui.label(RichText::new(l).font(mono(12.0)).color(MUTED));
-                        }
-                    });
+            });
+            ui.add_space(8.0);
+            if start_rec {
+                self.recording = if recording { None } else { Some(i) };
+                self.note.clear();
+            }
+        }
+        if let Some(i) = duplicate {
+            let mut k = self.edit.keymaps[i].clone();
+            k.name = format!("{} copy", k.name);
+            k.hotkey.clear();
+            self.edit.keymaps.insert(i + 1, k);
+        }
+        if let Some(i) = remove {
+            self.edit.keymaps.remove(i);
+            self.recording = None;
+        }
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new("Add keymap").min_size(Vec2::new(120.0, 30.0))).clicked() {
+                self.edit.keymaps.push(crate::keymap::KeyMap::default());
+            }
+            if !self.edit.orders.enabled {
+                ui.label(RichText::new("Order entry is off (Orders page): keymaps do nothing until it is on.").size(12.0).color(AMBER));
+            }
+        });
+        if self.recording.is_some() && !self.note.is_empty() {
+            ui.colored_label(RED, &self.note);
+        }
+    }
+
+    fn page_interface(&mut self, ui: &mut Ui) {
+        page_title(ui, "Interface", "Panel sizes are saved when you drag them.");
+        section(ui, "Layout", |ui| {
+            srow(ui, "Panel sizes", "Puts the scanner, charts and tabs back to their default sizes.", |ui| {
+                if ui.button("Reset panel sizes").clicked() {
+                    self.layout = Layout::default();
+                    self.layout_gen += 1;
                 }
             });
         });

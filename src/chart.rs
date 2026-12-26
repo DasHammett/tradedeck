@@ -57,6 +57,8 @@ pub struct Draft {
 #[derive(Default)]
 pub struct TradeUi {
     pub armed: Option<Side>,
+    /// A hotkey order is waiting for a click on a chart price (the text says which order).
+    pub key_wait: Option<String>,
     pub draft: Option<Draft>,
 }
 
@@ -93,6 +95,8 @@ pub struct ChartOut {
     pub annots_changed: bool,
     /// The Confirm button of a draft was pressed: the bracket and its share count.
     pub confirm: Option<(Draft, f64)>,
+    /// The price clicked on this chart while a hotkey order was waiting for one.
+    pub price_click: Option<f64>,
 }
 
 const ANNOT_COLOR: Color32 = AMBER;
@@ -204,7 +208,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Candle], note: &str, typing: &str, ctl: &mut ChartCtl) -> ChartOut {
-    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false, confirm: None };
+    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false, confirm: None, price_click: None };
 
     // ---- header: ticker, timeframe, state, annotation tools
     ui.horizontal(|ui| {
@@ -231,6 +235,9 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
         });
         if !note.is_empty() {
             ui.label(RichText::new(note).size(12.0).color(MUTED));
+        }
+        if let Some(name) = &ctl.trade.key_wait {
+            ui.label(RichText::new(format!("Click a price for \"{name}\" (Esc cancels)")).size(12.0).color(AMBER));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button(RichText::new("Clear").size(12.0)).on_hover_text("Remove all lines on this symbol (Ctrl+Delete). Right-click a single line to remove just that one.").clicked() && !ctl.annots.is_empty() {
@@ -457,7 +464,8 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
             ctl.trade.draft = None;
         }
     }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && (ctl.trade.armed.is_some() || ctl.trade.draft.is_some()) {
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && (ctl.trade.armed.is_some() || ctl.trade.draft.is_some() || ctl.trade.key_wait.is_some()) {
+        ctl.trade.key_wait = None;
         ctl.trade.armed = None;
         ctl.trade.draft = None;
     }
@@ -474,6 +482,16 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
             }
         }
     }
+    if ctl.trade.key_wait.is_some() {
+        if resp.clicked() {
+            if let Some(q) = resp.interact_pointer_pos().filter(|q| plot.contains(*q)) {
+                out.price_click = Some(price_at(q.y));
+            }
+        }
+        if in_plot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+    }
     if ctl.trade.armed.is_some() && in_plot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
@@ -482,7 +500,7 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
     }
 
     // ---- clicking: place annotations / delete the nearest one
-    if resp.clicked() && *ctl.tool != Tool::None && ctl.trade.armed.is_none() {
+    if resp.clicked() && *ctl.tool != Tool::None && ctl.trade.armed.is_none() && ctl.trade.key_wait.is_none() {
         if let Some(q) = resp.interact_pointer_pos().filter(|q| plot.contains(*q)) {
             let price = price_at(q.y);
             let t = time_of_idx(candles, tf, first_f + (q.x - plot.min.x) / step - 0.5);

@@ -64,7 +64,7 @@ pub enum Command {
     Order(OrderRequest),
     /// Cancel this client's open orders in a symbol.
     CancelOrders(String),
-    /// An entry with its stop and target attached.
+    /// A ticket: a first order with an optional take-profit and stop-loss.
     Bracket(BracketRequest),
 }
 
@@ -77,15 +77,16 @@ pub struct OrderRequest {
     pub ioc: bool,
 }
 
-/// An entry with its stop and target, sent together (the stop and target only become active when the entry fills).
+/// One ticket: a first order and, optionally, a take-profit and a stop-loss linked to it
+/// (they only become active when the first order fills).
 #[derive(Clone, Debug)]
 pub struct BracketRequest {
     pub symbol: String,
     pub side: crate::orders::Side,
     pub qty: f64,
-    pub entry: f64,
-    pub stop: f64,
-    pub target: f64,
+    pub kind: crate::orders::EntryKind,
+    pub target: Option<f64>,
+    pub stop: Option<f64>,
     /// The stop is a stop-limit; its limit is this far beyond the stop price.
     pub stop_slack: f64,
 }
@@ -661,47 +662,95 @@ fn place_order(client: &Client, out: &Out, cfg: &Config, account: &str, book: &O
     }
 }
 
-/// Entry limit, take-profit limit and stop-limit, linked to the entry and sent in one go.
-/// The stop and the target stay dormant at the broker until the entry fills.
+/// The first order (limit, stop, stop-limit or trailing stop) with an optional take-profit limit
+/// and stop-limit linked to it, sent in one go.
 fn place_bracket(client: &Client, out: &Out, cfg: &Config, account: &str, book: &OrderBook, req: &BracketRequest) {
+    use crate::orders::EntryKind;
     use ibapi::orders::{Action, Order, OrderType, TimeInForce};
     if cfg.paper_only && !cfg.is_paper_port() {
         out.log("ORDER  refused: paper-only mode is on but the port is not a paper port");
         return;
     }
     let long = req.side == crate::orders::Side::Buy;
+    let entry = req.kind.price();
     // Sanity: the stop must be on the losing side of the entry and the target on the winning side.
-    let ok = if long { req.stop < req.entry && req.target > req.entry } else { req.stop > req.entry && req.target < req.entry };
-    if !ok || req.qty < 1.0 {
-        out.log("ORDER  bracket refused: stop and target are on the wrong sides of the entry");
+    let ok = req.qty >= 1.0
+        && req.target.is_none_or(|t| if long { t > entry } else { t < entry })
+        && req.stop.is_none_or(|s| if long { s < entry } else { s > entry });
+    if !ok {
+        out.log("ORDER  refused: the target or stop is on the wrong side of the entry");
         return;
     }
     let contract = Contract::stock(&req.symbol).build();
     let (entry_action, exit_action) = if long { (Action::Buy, Action::Sell) } else { (Action::Sell, Action::Buy) };
     let base = |action: Action| Order { action, total_quantity: req.qty, outside_rth: true, tif: TimeInForce::Day, account: account.to_string(), ..Default::default() };
+    let has_children = req.target.is_some() || req.stop.is_some();
     let parent_id = client.next_order_id();
-    let target_id = client.next_order_id();
-    let stop_id = client.next_order_id();
-    let parent = Order { order_id: parent_id, order_type: Some(OrderType::Limit), limit_price: Some(req.entry), transmit: false, ..base(entry_action) };
-    let target = Order { order_id: target_id, parent_id, order_type: Some(OrderType::Limit), limit_price: Some(req.target), transmit: false, ..base(exit_action) };
-    let slack = req.stop_slack.max(0.0);
-    let stop_limit = if long { req.stop - slack } else { req.stop + slack };
-    let stop = Order { order_id: stop_id, parent_id, order_type: Some(OrderType::StopLimit), aux_price: Some(req.stop), limit_price: Some(stop_limit.max(0.0001)), transmit: true, ..base(exit_action) };
-    match client.submit_orders([(parent_id, &contract, &parent), (target_id, &contract, &target), (stop_id, &contract, &stop)]) {
+    let mut parent = Order { order_id: parent_id, transmit: !has_children, ..base(entry_action) };
+    match req.kind {
+        EntryKind::Limit(p) => {
+            parent.order_type = Some(OrderType::Limit);
+            parent.limit_price = Some(p);
+        }
+        EntryKind::Stop(p) => {
+            parent.order_type = Some(OrderType::Stop);
+            parent.aux_price = Some(p);
+        }
+        EntryKind::StopLimit { trigger, limit } => {
+            parent.order_type = Some(OrderType::StopLimit);
+            parent.aux_price = Some(trigger);
+            parent.limit_price = Some(limit);
+        }
+        EntryKind::Trail { amount, initial } => {
+            parent.order_type = Some(OrderType::TrailingStop);
+            parent.aux_price = Some(amount);
+            parent.trail_stop_price = Some(initial);
+        }
+    }
+    let mut batch: Vec<(i32, Order)> = vec![(parent_id, parent)];
+    let mut infos: Vec<BrokerEvent> = Vec::new();
+    let exit_side = if long { crate::orders::Side::Sell } else { crate::orders::Side::Buy };
+    let first_limit = match req.kind {
+        EntryKind::Limit(p) => Some(p),
+        EntryKind::StopLimit { limit, .. } => Some(limit),
+        _ => None,
+    };
+    infos.push(BrokerEvent::OrderInfo { id: parent_id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: first_limit.or(Some(entry)), kind: req.kind.label().to_string() });
+    let mut stop_limit = None;
+    if let Some(t) = req.target {
+        let id = client.next_order_id();
+        batch.push((id, Order { order_id: id, parent_id, order_type: Some(OrderType::Limit), limit_price: Some(t), transmit: false, ..base(exit_action) }));
+        infos.push(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: exit_side.word().to_string(), qty: req.qty, limit: Some(t), kind: "LMT TARGET".into() });
+    }
+    if let Some(sp) = req.stop {
+        let id = client.next_order_id();
+        let slack = req.stop_slack.max(0.0);
+        let lim = (if long { sp - slack } else { sp + slack }).max(0.0001);
+        stop_limit = Some(lim);
+        batch.push((id, Order { order_id: id, parent_id, order_type: Some(OrderType::StopLimit), aux_price: Some(sp), limit_price: Some(lim), transmit: false, ..base(exit_action) }));
+        infos.push(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: exit_side.word().to_string(), qty: req.qty, limit: Some(sp), kind: "STP LMT".into() });
+    }
+    // The last order of the batch releases the whole group.
+    if has_children {
+        if let Some(last) = batch.last_mut() {
+            last.1.transmit = true;
+        }
+    }
+    let ids: Vec<i32> = batch.iter().map(|b| b.0).collect();
+    let refs: Vec<(i32, &Contract, &Order)> = batch.iter().map(|(id, o)| (*id, &contract, o)).collect();
+    match client.submit_orders(refs) {
         Ok(()) => {
             if let Ok(mut m) = book.lock() {
-                for id in [parent_id, target_id, stop_id] {
-                    m.insert(id, (req.symbol.clone(), true));
+                for id in &ids {
+                    m.insert(*id, (req.symbol.clone(), true));
                 }
             }
-            let info = |id: i32, side: crate::orders::Side, limit: f64, kind: &str| BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: side.word().to_string(), qty: req.qty, limit: Some(limit), kind: kind.to_string() };
-            let exit_side = if long { crate::orders::Side::Sell } else { crate::orders::Side::Buy };
-            out.send(info(parent_id, req.side, req.entry, "LMT"));
-            out.send(info(target_id, exit_side, req.target, "LMT TARGET"));
-            out.send(info(stop_id, exit_side, req.stop, "STP LMT"));
-            out.log(format!("ORDER  bracket #{parent_id}/#{target_id}/#{stop_id} {} {} {} @ {} target {} stop {} (limit {}) sent to account {account}", req.side.word(), req.qty, req.symbol, req.entry, req.target, req.stop, stop_limit));
+            for i in infos {
+                out.send(i);
+            }
+            out.log(format!("ORDER  #{:?} {} {} {} {} target {:?} stop {:?} (stop limit {:?}) sent to account {account}", ids, req.side.word(), req.qty, req.symbol, req.kind.label(), req.target, req.stop, stop_limit));
         }
-        Err(e) => out.log(format!("ORDER  bracket for {} was not sent: {e}", req.symbol)),
+        Err(e) => out.log(format!("ORDER  {} was not sent: {e}", req.symbol)),
     }
 }
 
@@ -953,31 +1002,42 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                         out.send(BrokerEvent::Position { symbol: req.symbol, qty: q, avg_cost: a });
                     }
                     Command::Bracket(req) => {
-                        use crate::orders::Side;
+                        use crate::orders::{EntryKind, Side};
                         let exit = if req.side == Side::Buy { Side::Sell } else { Side::Buy };
-                        let (pid, tid, sid) = (sim_order_id + 1, sim_order_id + 2, sim_order_id + 3);
-                        sim_order_id += 3;
-                        let kinds = [(pid, req.side, req.entry, "LMT"), (tid, exit, req.target, "LMT TARGET"), (sid, exit, req.stop, "STP LMT")];
-                        for (id, side, px, kind) in kinds {
-                            out.send(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: side.word().to_string(), qty: req.qty, limit: Some(px), kind: kind.into() });
+                        let pid = sim_order_id + 1;
+                        sim_order_id += 1;
+                        let entry = req.kind.price();
+                        out.send(BrokerEvent::OrderInfo { id: pid, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: Some(entry), kind: req.kind.label().to_string() });
+                        let mut kids = Vec::new();
+                        for (px, kind) in [(req.target, "LMT TARGET"), (req.stop, "STP LMT")] {
+                            if let Some(px) = px {
+                                sim_order_id += 1;
+                                out.send(BrokerEvent::OrderInfo { id: sim_order_id, symbol: req.symbol.clone(), side: exit.word().to_string(), qty: req.qty, limit: Some(px), kind: kind.into() });
+                                kids.push(sim_order_id);
+                            }
                         }
-                        out.log(format!("ORDER  bracket #{pid}/#{tid}/#{sid} {} {} {} @ {} target {} stop {} sent (simulated)", req.side.word(), req.qty, req.symbol, req.entry, req.target, req.stop));
-                        // The entry fills at once; the target and stop stay working.
-                        let signed = if req.side == Side::Buy { req.qty } else { -req.qty };
-                        let e = sim_pos.entry(req.symbol.clone()).or_insert((0.0, 0.0));
-                        let new_qty = e.0 + signed;
-                        if signed > 0.0 && new_qty > 0.0 {
-                            e.1 = (e.0 * e.1 + signed * req.entry) / new_qty;
+                        out.log(format!("ORDER  #{pid} {} {} {} {} target {:?} stop {:?} sent (simulated)", req.side.word(), req.qty, req.symbol, req.kind.label(), req.target, req.stop));
+                        // Limit entries fill at once; other types stay working in the simulator.
+                        if matches!(req.kind, EntryKind::Limit(_)) {
+                            let signed = if req.side == Side::Buy { req.qty } else { -req.qty };
+                            let e = sim_pos.entry(req.symbol.clone()).or_insert((0.0, 0.0));
+                            let new_qty = e.0 + signed;
+                            if signed > 0.0 && new_qty > 0.0 {
+                                e.1 = (e.0 * e.1 + signed * entry) / new_qty;
+                            }
+                            e.0 = new_qty;
+                            let (q, a) = *e;
+                            out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0) });
+                            out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(entry), terminal: true });
+                            out.send(BrokerEvent::Position { symbol: req.symbol.clone(), qty: q, avg_cost: a });
+                        } else {
+                            out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Submitted".into(), filled: 0.0, remaining: req.qty, avg_price: None, terminal: false });
+                            sim_working.push((pid, req.symbol.clone(), req.qty));
                         }
-                        e.0 = new_qty;
-                        let (q, a) = *e;
-                        out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0) });
-                        out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(req.entry), terminal: true });
-                        out.send(BrokerEvent::Position { symbol: req.symbol.clone(), qty: q, avg_cost: a });
-                        for id in [tid, sid] {
+                        for id in kids {
                             out.send(BrokerEvent::OrderStatus { id, symbol: req.symbol.clone(), status: "Submitted".into(), filled: 0.0, remaining: req.qty, avg_price: None, terminal: false });
+                            sim_working.push((id, req.symbol.clone(), req.qty));
                         }
-                        sim_working.extend([(tid, req.symbol.clone(), req.qty), (sid, req.symbol.clone(), req.qty)]);
                     }
                     Command::CancelOrders(sym) => {
                         let (mine, rest): (Vec<_>, Vec<_>) = sim_working.drain(..).partition(|(_, s, _)| *s == sym);

@@ -187,3 +187,10 @@ The Orders tab lists today's orders (newest first, with a Cancel button on worki
 - Chart trading: Ctrl+B (buy) or Ctrl+Shift+S (sell), or the Buy / Sell buttons in a chart header. Click a price on any chart: the entry (blue), stop (orange) and target (green) lines appear. Drag any line; dragging the entry moves the whole bracket, Shift+drag moves the entry alone. The box at the entry shows the shares (risk per bracket divided by the stop distance, within the size limits), the dollars at risk and the R multiple. **Confirm** sends the entry with the stop and target attached; Esc or x discards.
 - The stop is a stop-limit (market stops are not accepted outside regular hours); its limit is "stop slack $" beyond the stop (Settings).
 - Not built yet: dragging the stop and target of an open position to modify the live orders.
+
+
+### Round 9: settings overhaul and keymaps
+
+- Settings is now a category list (Connection, Market data, Scanner, Bursts, Orders, Keymaps, Interface) with grouped sections, a short explanation under each setting, and a footer with Save and connect / Save / Back (Back discards; "Unsaved changes" shows when something differs).
+- **Keymaps**: each one has a name, a recorded key (click Record key, press the combination; plain letters are refused because they type a ticker), side, type (LMT, STP, STP LMT, TRAIL), offset in cents (the trailing amount for TRAIL), price source (Bid, Ask, or Chart: press the key, then click a price on any chart) and an optional bracket (price base Bid/Ask/Chart, take profit and stop loss in cents from that base; 0 leaves a leg out). Offsets go above the price for a buy and below it for a sell. Size comes from the order panel (shares or $). Confirmation follows the "confirm each order" setting; a box at the bottom shows exactly what will be sent.
+- STP and TRAIL are only triggered by IBKR in regular hours; use STP LMT pre-market. A bracket's stop is always a stop-limit (stop slack in Orders).

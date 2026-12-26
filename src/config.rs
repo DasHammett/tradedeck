@@ -35,6 +35,8 @@ pub struct Config {
     pub burst: crate::burst::BurstParams,
     /// Order entry settings (off by default).
     pub orders: crate::orders::OrderCfg,
+    /// User-defined order hotkeys.
+    pub keymaps: Vec<crate::keymap::KeyMap>,
     /// Weight of volume per minute in the final ranking.
     pub scan_vol_weight: f32,
     /// Rows trading less than this many dollars per minute are hidden.
@@ -88,6 +90,7 @@ impl Default for Config {
             scan_pool: 60,
             burst: crate::burst::BurstParams::default(),
             orders: crate::orders::OrderCfg::default(),
+            keymaps: Vec::new(),
             scan_vol_weight: 2.0,
             scan_min_dollar_min: 5000.0,
             enrich: true,
@@ -131,6 +134,24 @@ impl Config {
                 "Port {} is not a standard paper port (7497 or 4002). Untick \"Paper only\" to allow it.",
                 self.port
             ));
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for k in self.keymaps.iter().filter(|k| k.enabled) {
+            if k.hotkey.is_empty() {
+                continue;
+            }
+            match crate::keymap::Hotkey::parse(&k.hotkey) {
+                None => return Some(format!("Keymap \"{}\": \"{}\" is not a valid key combination.", k.name, k.hotkey)),
+                Some(h) => {
+                    if let Some(why) = h.problem() {
+                        return Some(format!("Keymap \"{}\": {why}.", k.name));
+                    }
+                    if seen.contains(&h.text()) {
+                        return Some(format!("Keymap \"{}\": {} is used by another keymap.", k.name, h.text()));
+                    }
+                    seen.push(h.text());
+                }
+            }
         }
         None
     }
