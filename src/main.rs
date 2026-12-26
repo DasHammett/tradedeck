@@ -1,5 +1,6 @@
 mod app;
 mod book;
+mod ecchart;
 mod broker;
 mod burst;
 mod chart;

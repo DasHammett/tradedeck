@@ -125,6 +125,7 @@ pub struct App {
     tool: Tool,
     pending: Option<Pending>,
     trade: TradeUi,
+    ec1: crate::ecchart::EcChart, // experiment: 1m chart from egui-charts
     /// A hotkey order waiting for a click on a chart price.
     key_wait: Option<crate::keymap::KeyMap>,
     /// A hotkey order waiting for Enter (or Esc): the ticket and its description.
@@ -402,6 +403,7 @@ impl App {
             tool: Tool::None,
             pending: None,
             trade: TradeUi::default(),
+            ec1: crate::ecchart::EcChart::new(),
             key_wait: None,
             key_confirm: None,
             settings_page: SettingsPage::Connection,
@@ -962,6 +964,10 @@ impl eframe::App for App {
                     let mut ctl_annots = self.annots.entry(symbol.clone()).or_default();
                     // Row 1: 1m 48% | 5m 26% | 1D 26%
                     row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
+                        if i == 0 {
+                            self.ec1.show(ui, &symbol, charts[0]);
+                            return;
+                        }
                         let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
                         let o = chart_card(ui, i, tfs[i], &symbol, charts[i], &note, &typing, &mut ctl);
                         picked[i] = o.picked;
