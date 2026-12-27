@@ -103,7 +103,7 @@ const ANNOT_COLOR: Color32 = AMBER;
 const BADGE_FILL: Color32 = Color32::from_rgb(0xf5, 0xb3, 0x24);
 const BADGE_TEXT: Color32 = Color32::from_rgb(0x15, 0x19, 0x20);
 /// Vertical nudge (fraction of font size) that puts capitals in the middle of the box.
-const BADGE_DY: f32 = 0.18;
+const BADGE_DY: f32 = 0.03; // what is left after the font-level shift (theme::MONO_DY)
 
 /// The ticker in a rounded, tinted box so it is obvious which symbol a panel shows.
 pub fn ticker_badge(ui: &mut Ui, sym: &str, size: f32) {

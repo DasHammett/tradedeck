@@ -965,7 +965,9 @@ impl eframe::App for App {
                     // Row 1: 1m 48% | 5m 26% | 1D 26%
                     row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
                         if i == 0 {
-                            picked[0] = self.ec1.show(ui, &symbol, tfs[0], charts[0]);
+                            let (p, h) = self.ec1.show(ui, &symbol, tfs[0], charts[0]);
+                            picked[0] = p;
+                            hover |= h;
                             return;
                         }
                         let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
@@ -998,10 +1000,12 @@ impl eframe::App for App {
                             price_click = price_click.or(o.price_click);
                         }
                         1 => {
-                            depth(ui, depth_data.as_ref(), &symbol, 215.0);
-                            if let Some(a) = order_entry(ui, &mut self.ord, &mut self.cfg.orders, &order_env, &mut save_orders_cfg) {
-                                order_act = Some(a);
-                            }
+                            egui::Panel::bottom("order_panel").resizable(false).show_separator_line(false).frame(egui::Frame::NONE).show_inside(ui, |ui| {
+                                if let Some(a) = order_entry(ui, &mut self.ord, &mut self.cfg.orders, &order_env, &mut save_orders_cfg) {
+                                    order_act = Some(a);
+                                }
+                            });
+                            depth(ui, depth_data.as_ref());
                         }
                         _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
                     });
@@ -2250,6 +2254,7 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
         // header: title, account kind, position
         ui.horizontal(|ui| {
+            ui.set_min_height(20.0);
             ui.label(RichText::new("ORDER").size(11.0).color(MUTED).strong());
             let (t, c) = if env.paper { ("PAPER", GREEN) } else { ("LIVE", RED) };
             ui.label(RichText::new(format!(" {t} ")).size(11.0).color(c).background_color(c.gamma_multiply(0.22)).strong());
@@ -2265,6 +2270,7 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         // size: shares or dollars
         let mut typed = false;
         ui.horizontal(|ui| {
+            ui.set_min_height(30.0); // the text box is the tallest item; keep the others centred on it
             for (m, label) in [(SizeMode::Shares, "Shares"), (SizeMode::Dollars, "$ amount")] {
                 if ui.selectable_label(cfg.mode == m, RichText::new(label).size(13.0)).clicked() && cfg.mode != m {
                     cfg.mode = m;
@@ -2471,7 +2477,7 @@ fn signed_k(v: f64) -> String {
     }
 }
 
-fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str, reserve: f32) {
+fn depth(ui: &mut Ui, live: Option<&DepthView>) {
     let demo_view;
     let d = match live {
         Some(d) => d,
@@ -2481,8 +2487,6 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str, reserve: f32) {
         }
     };
     let is_demo = live.is_none();
-    panel_header(ui, symbol, "Market depth", if is_demo { "demo data" } else { "smart depth, per exchange" });
-    ui.add_space(4.0);
     let w = ui.available_width();
 
     // Position banner (green when ahead, red when behind)
@@ -2510,6 +2514,7 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str, reserve: f32) {
 
     // Imbalance bar and delta chips
     ui.horizontal(|ui| {
+        ui.set_min_height(24.0);
         ui.label(RichText::new("IMBAL").size(11.0).color(MUTED).strong());
         let bar_w = (ui.available_width() - 90.0).max(40.0);
         let (r, _) = ui.allocate_exact_size(Vec2::new(bar_w, 14.0), Sense::hover());
@@ -2533,6 +2538,7 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str, reserve: f32) {
     });
     ui.add_space(2.0);
     ui.horizontal(|ui| {
+        ui.set_min_height(18.0);
         ui.label(RichText::new("DELTA").size(11.0).color(MUTED).strong());
         for (label, v) in d.deltas {
             ui.label(RichText::new(format!("Δ{label}")).size(11.0).color(MUTED));
@@ -2586,26 +2592,29 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>, symbol: &str, reserve: f32) {
     ui.allocate_space(Vec2::new(w, 18.0));
 
     let (bt, at) = (level_tints(&d.bids, 0), level_tints(&d.asks, 3));
-    // leave room below for the order entry panel
-    let fit = ((ui.available_height() - reserve - 24.0) / 30.0).floor().max(3.0) as usize;
-    let n = d.bids.len().max(d.asks.len()).min(fit);
-    let row_h = 28.0;
-    let top = ui.cursor().min;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, n as f32 * (row_h + 2.0)), Sense::hover());
-    let _ = rect;
-    let pt = ui.painter();
-    for i in 0..n {
-        let y = top.y + i as f32 * (row_h + 2.0);
-        if let Some(r) = d.bids.get(i) {
-            let rr = Rect::from_min_size(Pos2::new(top.x, y), Vec2::new(half, row_h));
-            depth_row(pt, rr, r, bt[i], false, false);
+    // The order panel is pinned below, so what is left is ours: stretch the rows to fill it, and
+    // scroll (never drop levels) when even the smallest rows do not fit.
+    let foot_h = if is_demo || d.top_only.is_empty() { 20.0 } else { 36.0 };
+    let avail = (ui.available_height() - foot_h).max(60.0);
+    let n = d.bids.len().max(d.asks.len()).max(1);
+    let row_h = (avail / n as f32 - 2.0).clamp(20.0, 38.0);
+    egui::ScrollArea::vertical().id_salt("depth_rows").max_height(avail).auto_shrink([false, true]).show(ui, |ui| {
+        let top = ui.cursor().min;
+        ui.allocate_exact_size(Vec2::new(w, n as f32 * (row_h + 2.0)), Sense::hover());
+        let pt = ui.painter();
+        for i in 0..n {
+            let y = top.y + i as f32 * (row_h + 2.0);
+            if let Some(r) = d.bids.get(i) {
+                let rr = Rect::from_min_size(Pos2::new(top.x, y), Vec2::new(half, row_h));
+                depth_row(pt, rr, r, bt[i], false, false);
+            }
+            if let Some(r) = d.asks.get(i) {
+                let rr = Rect::from_min_size(Pos2::new(top.x + half + gap, y), Vec2::new(half, row_h));
+                let flagged = is_demo && (r.price - 5.71).abs() < 1e-9 && r.exch == "IEX";
+                depth_row(pt, rr, r, at[i], true, flagged);
+            }
         }
-        if let Some(r) = d.asks.get(i) {
-            let rr = Rect::from_min_size(Pos2::new(top.x + half + gap, y), Vec2::new(half, row_h));
-            let flagged = is_demo && (r.price - 5.71).abs() < 1e-9 && r.exch == "IEX";
-            depth_row(pt, rr, r, at[i], true, flagged);
-        }
-    }
+    });
     if is_demo {
         ui.label(RichText::new("Possible hidden seller · IEX @ 5.71 · 6 refills, 1,280 sh executed (demo)").size(12.0).color(AMBER));
     } else {

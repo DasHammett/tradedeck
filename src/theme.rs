@@ -1,7 +1,7 @@
 //! Colours and fonts. Numbers use Kibernetyk Mono (SIL OFL 1.1, see assets/fonts/OFL.txt).
 
 use eframe::egui;
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, FontTweak};
 use std::sync::Arc;
 
 pub const BG: Color32 = Color32::from_rgb(0x0d, 0x11, 0x17);
@@ -25,6 +25,9 @@ pub const LEVEL_TINTS: [Color32; 6] = [
     Color32::from_rgb(0x2f, 0x47, 0x66),
 ];
 
+/// How far the mono font's glyphs are shifted down, as a fraction of the font size.
+pub const MONO_DY: f32 = 0.15;
+
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("kibernetyk".into()))
 }
@@ -33,7 +36,9 @@ pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "kibernetyk".into(),
-        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/KibernetykMono-Regular.ttf"))),
+        // Kibernetyk has a tall line gap and a high ascent, so its capitals sit about 0.15 em above the
+        // middle of their line box. Shift the glyphs down so text centres in buttons, rows and chips.
+        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/KibernetykMono-Regular.ttf")).tweak(FontTweak { y_offset_factor: MONO_DY, ..Default::default() })),
     );
     // Named family falls back to the default fonts for glyphs Kibernetyk lacks.
     let mut chain = vec!["kibernetyk".to_string()];
@@ -47,7 +52,11 @@ pub fn install(ctx: &egui::Context) {
     v.extreme_bg_color = BG;
     v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER);
     v.override_text_color = Some(TEXT);
-    ctx.set_visuals(v);
+    // egui keeps one style for a light system theme and one for a dark one, and follows the system.
+    // Dark visuals in both, and a pinned preference, so library widgets (toolbars, dialogs, menus)
+    // are dark on a machine whose system theme is light.
+    ctx.all_styles_mut(|style| style.visuals = v.clone());
+    ctx.set_theme(egui::ThemePreference::Dark);
 }
 
 /// Price text the way TWS shows it: four decimals below $1, two from $1 up.
