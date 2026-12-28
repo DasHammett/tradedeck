@@ -13,7 +13,8 @@ use egui_charts::model::{Bar, BarData, ChartType, Timeframe};
 use egui_charts::studies::Indicator;
 use egui_charts::theme::Theme;
 use egui_charts::ui::app_state::ChartAppState;
-use egui_charts::ui::context_menu::{ChartContextAction, ChartMenus, ContextMenuAction};
+use egui_charts::ui::context_menu::{ChartContextAction, ChartMenus, ContextMenuAction, HostMenuEntry};
+use egui_charts::widget::RightClickTarget;
 use egui_charts::ui::dialogs::drawing_properties::{DrawingId, DrawingPropertiesDialog};
 use egui_charts::ui::dialogs::indicator_dialog::IndicatorSettingsDialog;
 use egui_charts::ui::dialogs::{
@@ -21,14 +22,22 @@ use egui_charts::ui::dialogs::{
 };
 use egui_charts::ui::drawing_toolbar::{DrawingToolbar, DrawingToolbarAction};
 use egui_charts::ui::top_toolbar::{
-    IndicatorDialog, IndicatorDialogAction, SettingsAction, SettingsDialog, TopToolbar, TopToolbarAction,
+    IndicatorDialog, IndicatorDialogAction, SettingsAction, SettingsDialog, ToolbarEntry, TopToolbar, TopToolbarAction,
 };
 use egui_charts::ui::Control;
 use egui_charts::widget::settings::ChartSettingsState;
 use egui_charts::widget::{Chart, SeriesId};
 
+use crate::chart::{draw_draft, draw_live, ChartOut, Draft, LiveLine, TradeEnv, TradeUi};
 use crate::market::Tf;
+use crate::orders::{tick, Side};
 use crate::model::Candle;
+
+/// Width of the drawing toolbar. The library draws it in its own width, so the two must match or the
+/// toolbar overlaps the chart.
+const LIB_TOOLS_W: f32 = 52.0;
+const TOOLS_SCALE: f32 = 0.7;
+const TOOLS_W: f32 = LIB_TOOLS_W * TOOLS_SCALE + 4.0;
 
 pub struct EcChart {
     chart: Chart,
@@ -143,6 +152,13 @@ impl EcChart {
             menus.set_control_visible(c, false);
         }
 
+        // Chart trading: buttons on the right of the toolbar and rows in the background menu.
+        for (id, label) in [("buy", "Buy"), ("sell", "Sell"), ("cancel", "Cancel")] {
+            top.host_entries.push(ToolbarEntry::new(id, label));
+        }
+        menus.host_entries.push(HostMenuEntry::new("bracket_buy", "Buy bracket here").when(|c| matches!(c.target, RightClickTarget::Background { .. } | RightClickTarget::Element { .. }) && c.price.is_finite()));
+        menus.host_entries.push(HostMenuEntry::new("bracket_sell", "Sell bracket here").when(|c| matches!(c.target, RightClickTarget::Background { .. } | RightClickTarget::Element { .. }) && c.price.is_finite()));
+
         let mut chart = Chart::new(BarData::from_bars(Vec::new()));
         chart.set_tooltip_enabled(false); // no hover readout box
         chart.config_mut().navigation_buttons = NavigationButtons::Never; // no -, +, <, > strip
@@ -161,7 +177,11 @@ impl EcChart {
             last_t: 0,
             demo_base: 0,
             top,
-            draw: DrawingToolbar::new(),
+            draw: {
+                let mut d = DrawingToolbar::new();
+                d.config.width = LIB_TOOLS_W;
+                d
+            },
             menus,
             indicators: IndicatorDialog::new(),
             study_settings: IndicatorSettingsDialog::default(),
@@ -246,8 +266,12 @@ impl EcChart {
         self.last_t = last.t;
     }
 
-    fn on_menu(&mut self, ctx: &egui::Context, action: ChartContextAction) {
+    fn on_menu(&mut self, ctx: &egui::Context, action: ChartContextAction, trade: &mut TradeUi, symbol: &str) {
         match action {
+            ChartContextAction::Host { id, context } => {
+                let side = if id == "bracket_sell" { Side::Sell } else { Side::Buy };
+                self.new_draft(trade, symbol, side, context.price);
+            }
             ChartContextAction::Chart(a) => match a {
                 ContextMenuAction::OpenSettings | ContextMenuAction::OpenSeriesSettings => {
                     self.settings.open(ChartSettingsState::from_chart(&self.chart));
@@ -272,6 +296,22 @@ impl EcChart {
         }
     }
 
+    /// Lays out a bracket for `side` with its entry at `price`; the stop and target start a tenth of the
+    /// visible price range away (at least five ticks), the target twice as far as the stop.
+    fn new_draft(&mut self, trade: &mut TradeUi, symbol: &str, side: Side, price: f64) {
+        let m = self.chart.get_chart_mapping();
+        let tk = tick(price.max(0.01));
+        let r2 = |v: f64| (v / tk).round() * tk;
+        let span = (m.y_to_price(m.rect.min.y) - m.y_to_price(m.rect.max.y)).abs();
+        let dist = r2((span * 0.1).max(tk * 5.0));
+        let sg = if side == Side::Buy { 1.0 } else { -1.0 };
+        let entry = r2(price);
+        trade.draft = Some(Draft { symbol: symbol.to_string(), slot: 0, side, entry, stop: r2((entry - sg * dist).max(tk)), tp: r2(entry + sg * 2.0 * dist) });
+        trade.armed = None;
+        trade.key_wait = None;
+        self.chart.drawings_mut().set_active_tool(None);
+    }
+
     fn remove_all_studies(&mut self) {
         let ids: Vec<SeriesId> = self.chart.indicators().map(|(id, _)| id).collect();
         self.chart.user_action(|c| {
@@ -283,9 +323,18 @@ impl EcChart {
 
     /// Draws toolbars and chart. Returns the timeframe the user picked in the toolbar, if any, and whether
     /// the pointer is over the chart (typing a ticker works while it is).
-    pub fn show(&mut self, ui: &mut egui::Ui, symbol: &str, tf: Tf, candles: &[Candle]) -> (Option<Tf>, bool) {
+    pub fn show(&mut self, ui: &mut egui::Ui, symbol: &str, tf: Tf, candles: &[Candle], trade: &mut TradeUi, env: &TradeEnv, live: &[LiveLine]) -> EcOut {
         self.sync(symbol, tf, candles);
+        let mut out = EcOut::default();
         let mut picked = None;
+        if trade.draft.as_ref().is_some_and(|d| d.symbol != symbol) {
+            trade.draft = None;
+        }
+        // Buy / Sell arm a bracket (click a price to place it); Cancel discards that, or else cancels the
+        // symbol's working orders.
+        let label = |side: Side, name: &str| if trade.armed == Some(side) { format!("{name}: click a price") } else { name.to_string() };
+        self.top.host_entries[0].label = label(Side::Buy, "Buy");
+        self.top.host_entries[1].label = label(Side::Sell, "Sell");
         let state = HostState { symbol: symbol.to_string(), tf: to_timeframe(tf), chart_type: self.chart_type };
 
         self.top.timeframe_selector.current = state.tf;
@@ -302,6 +351,25 @@ impl EcChart {
             TopToolbarAction::Redo => {
                 self.chart.redo();
             }
+            TopToolbarAction::Host(id) => match id.as_str() {
+                "buy" | "sell" => {
+                    let side = if id == "buy" { Side::Buy } else { Side::Sell };
+                    trade.armed = if trade.armed == Some(side) { None } else { Some(side) };
+                    trade.draft = None;
+                    trade.key_wait = None;
+                    self.chart.drawings_mut().set_active_tool(None);
+                }
+                "cancel" => {
+                    if trade.armed.is_some() || trade.draft.is_some() || trade.key_wait.is_some() {
+                        trade.armed = None;
+                        trade.draft = None;
+                        trade.key_wait = None;
+                    } else {
+                        out.cancel_orders = true;
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
         let theme = Theme::dark();
@@ -309,24 +377,83 @@ impl EcChart {
             self.chart.add_indicator(ind);
         }
 
-        egui::Panel::left("ec_draw_tools").resizable(false).exact_size(46.0).show_separator_line(false).show_inside(ui, |ui| {
-            match self.draw.show_with_action(ui) {
-                DrawingToolbarAction::SelectTool(t) => {
-                    self.chart.drawings_mut().set_active_tool(Some(t));
-                }
-                DrawingToolbarAction::ClearAllDrawings | DrawingToolbarAction::RemoveAllDrawings => {
-                    self.chart.drawings_mut().clear_all();
-                }
-                DrawingToolbarAction::RemoveAllIndicators => self.remove_all_studies(),
-                _ => {}
-            }
+        // The library draws its toolbar at a fixed 52 px column with 38 px buttons and has no size option, so
+        // it is hosted in its own layer and scaled down. Its scroll bar is hidden (the wheel still scrolls).
+        let tools = egui::Panel::left("ec_draw_tools").resizable(false).exact_size(TOOLS_W).show_separator_line(false).show_inside(ui, |ui| {
+            let rect = ui.max_rect();
+            let id = egui::Id::new("ec_draw_tools_area");
+            let layer = egui::LayerId::new(egui::Order::Middle, id);
+            let k = TOOLS_SCALE;
+            ui.ctx().set_transform_layer(layer, egui::emath::TSTransform::new(rect.min.to_vec2() * (1.0 - k), k));
+            let mut action = DrawingToolbarAction::None;
+            egui::Area::new(id).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false).show(ui.ctx(), |ui| {
+                ui.set_min_size(egui::vec2(LIB_TOOLS_W, rect.height() / k));
+                ui.set_max_size(egui::vec2(LIB_TOOLS_W, rect.height() / k));
+                let sc = &mut ui.spacing_mut().scroll;
+                sc.bar_width = 0.0;
+                sc.floating_width = 0.0;
+                sc.floating_allocated_width = 0.0;
+                action = self.draw.show_with_action(ui);
+            });
+            action
         });
+        match tools.inner {
+            DrawingToolbarAction::SelectTool(t) => {
+                self.chart.drawings_mut().set_active_tool(Some(t));
+            }
+            DrawingToolbarAction::ClearAllDrawings | DrawingToolbarAction::RemoveAllDrawings => {
+                self.chart.drawings_mut().clear_all();
+            }
+            DrawingToolbarAction::RemoveAllIndicators => self.remove_all_studies(),
+            _ => {}
+        }
 
-        self.chart.show(ui);
+        // The library draws a focus ring in the selection colour around a focused chart; hide it.
+        let resp = ui
+            .scope(|ui| {
+                ui.visuals_mut().selection.stroke.color = egui::Color32::TRANSPARENT;
+                self.chart.show(ui)
+            })
+            .inner;
+
+        // Chart trading. Esc drops whatever is pending; a click while armed places the draft; a click while
+        // a hotkey order waits for a price returns that price.
+        let mapping = self.chart.get_chart_mapping();
+        let plot = mapping.rect;
+        let y = |p: f64| mapping.price_to_y(p);
+        let price_at = |yy: f32| mapping.y_to_price(yy);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && (trade.armed.is_some() || trade.draft.is_some() || trade.key_wait.is_some()) {
+            trade.armed = None;
+            trade.draft = None;
+            trade.key_wait = None;
+        }
+        let click = resp.clicked().then(|| resp.interact_pointer_pos()).flatten().filter(|q| plot.contains(*q));
+        if let (Some(q), Some(side)) = (click, trade.armed) {
+            self.new_draft(trade, symbol, side, price_at(q.y));
+        } else if let (Some(q), true) = (click, trade.key_wait.is_some()) {
+            out.price_click = Some(price_at(q.y));
+        }
+        if (trade.armed.is_some() || trade.key_wait.is_some()) && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if trade.draft.is_some() && plot.width() > 10.0 {
+            let p = ui.painter().clone();
+            let pc = ui.painter().with_clip_rect(plot);
+            let mut o = ChartOut::default();
+            draw_draft(ui, &p, &pc, plot, plot.max.x + 30.0, trade, env, 0, &y, &price_at, &mut o);
+            out.confirm = o.confirm;
+        }
+        if !live.is_empty() && plot.width() > 10.0 {
+            let p = ui.painter().clone();
+            let pc = ui.painter().with_clip_rect(plot);
+            let mut o = ChartOut::default();
+            draw_live(ui, &p, &pc, plot, plot.max.x + 30.0, live, 0, &y, &price_at, &mut o);
+            out.modify = o.modify;
+        }
 
         // Right-click menus (chart, series, study, drawing, axes).
         if let Some(action) = self.menus.show(ui.ctx(), &mut self.chart) {
-            self.on_menu(ui.ctx(), action);
+            self.on_menu(ui.ctx(), action, trade, symbol);
         }
 
         // The legend's gear button (or a double-click on a study) asks the host to open the study's
@@ -367,6 +494,24 @@ impl EcChart {
         if ui.input(|i| i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))) {
             self.persist_drawings();
         }
-        (picked, ui.ui_contains_pointer())
+        out.picked = picked;
+        out.hover = ui.ui_contains_pointer();
+        out
     }
+}
+
+/// What the host needs back from the chart each frame.
+#[derive(Default)]
+pub struct EcOut {
+    pub picked: Option<Tf>,
+    /// The pointer is over the chart (typing a ticker works while it is).
+    pub hover: bool,
+    /// Confirm was pressed on the bracket draft.
+    pub confirm: Option<(Draft, f64)>,
+    /// A price was clicked while a hotkey order waited for one.
+    pub price_click: Option<f64>,
+    /// The Cancel button was pressed with nothing pending: cancel the symbol's working orders.
+    pub cancel_orders: bool,
+    /// A line of a sent order was dropped on a new price.
+    pub modify: Option<(i32, f64)>,
 }

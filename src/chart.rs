@@ -80,7 +80,31 @@ pub fn bracket_qty(d: &Draft, env: &TradeEnv) -> (f64, bool) {
     (raw.min(cap), raw > cap)
 }
 
+/// Which order of a bracket a line stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegKind {
+    Entry,
+    Target,
+    Stop,
+}
+
+/// A line for an order that was sent: the entry while it works (then the fill), the target and the stop.
+#[derive(Clone, Debug)]
+pub struct LiveLine {
+    pub id: i32,
+    pub kind: LegKind,
+    pub price: f64,
+    /// The entry price of the bracket, for the dollars in the label.
+    pub entry: f64,
+    pub qty: f64,
+    /// The bracket's side (the entry's).
+    pub side: Side,
+    /// The entry already filled: its line is the position, and cannot be moved.
+    pub filled: bool,
+}
+
 pub struct ChartCtl<'a> {
+    pub live: &'a [LiveLine],
     pub trade: &'a mut TradeUi,
     pub env: &'a TradeEnv,
     pub views: &'a mut [ChartView; 4],
@@ -89,6 +113,7 @@ pub struct ChartCtl<'a> {
     pub pending: &'a mut Option<Pending>,
 }
 
+#[derive(Default)]
 pub struct ChartOut {
     pub picked: Option<Tf>,
     pub hovered: bool,
@@ -97,6 +122,8 @@ pub struct ChartOut {
     pub confirm: Option<(Draft, f64)>,
     /// The price clicked on this chart while a hotkey order was waiting for one.
     pub price_click: Option<f64>,
+    /// A line of a sent order was dropped on a new price: the order id and the price.
+    pub modify: Option<(i32, f64)>,
 }
 
 const ANNOT_COLOR: Color32 = AMBER;
@@ -208,7 +235,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Candle], note: &str, typing: &str, ctl: &mut ChartCtl) -> ChartOut {
-    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false, confirm: None, price_click: None };
+    let mut out = ChartOut { picked: None, hovered: false, annots_changed: false, confirm: None, price_click: None, modify: None };
 
     // ---- header: ticker, timeframe, state, annotation tools
     ui.horizontal(|ui| {
@@ -496,7 +523,10 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
     if ctl.trade.draft.as_ref().is_some_and(|d| d.slot == slot) {
-        draw_draft(ui, &p, &pc, rect, plot, ctl, slot, &y, &price_at, &mut out);
+        draw_draft(ui, &p, &pc, plot, rect.max.x - 28.0, ctl.trade, ctl.env, slot, &y, &price_at, &mut out);
+    }
+    if !ctl.live.is_empty() {
+        draw_live(ui, &p, &pc, plot, rect.max.x - 28.0, ctl.live, slot, &y, &price_at, &mut out);
     }
 
     // ---- clicking: place annotations / delete the nearest one
@@ -558,8 +588,8 @@ fn money_text(v: f64) -> String {
 
 /// The three bracket lines with their labels, the entry box with Confirm, and the dragging.
 #[allow(clippy::too_many_arguments)]
-fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, rect: Rect, plot: Rect, ctl: &mut ChartCtl, slot: usize, y: &dyn Fn(f64) -> f32, price_at: &dyn Fn(f32) -> f64, out: &mut ChartOut) {
-    let Some(mut d) = ctl.trade.draft.clone() else { return };
+pub fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect, tag_x: f32, trade: &mut TradeUi, env: &TradeEnv, slot: usize, y: &dyn Fn(f64) -> f32, price_at: &dyn Fn(f32) -> f64, out: &mut ChartOut) {
+    let Some(mut d) = trade.draft.clone() else { return };
     let long = d.side == Side::Buy;
     let tk = tick(d.entry);
     let r2 = |v: f64| ((v / tk).round() * tk).max(tk);
@@ -603,10 +633,9 @@ fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, rect: Rect, pl
         }
     }
 
-    let (qty, capped) = bracket_qty(&d, ctl.env);
+    let (qty, capped) = bracket_qty(&d, env);
     let risk = (d.entry - d.stop).abs();
     let rr = (d.tp - d.entry).abs() / risk.max(tk);
-    let tag_x = rect.max.x - 28.0;
     let side_word = if long { "BUY" } else { "SELL" };
 
     let line = |price: f64, col: Color32, label: String| {
@@ -648,12 +677,12 @@ fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, rect: Rect, pl
     let col = if long { GREEN } else { RED };
     let ok_r = Rect::from_min_size(b.min + Vec2::new(8.0, 40.0), Vec2::new(128.0, 24.0));
     let x_r = Rect::from_min_size(b.min + Vec2::new(142.0, 40.0), Vec2::new(38.0, 24.0));
-    let enabled = ctl.env.blocked.is_none();
+    let enabled = env.blocked.is_none();
     let ok = ui.interact(ok_r, ui.id().with(("bracket-ok", slot)), if enabled { Sense::click() } else { Sense::hover() });
     p.rect_filled(ok_r, CornerRadius::same(5), col.gamma_multiply(if !enabled { 0.08 } else if ok.hovered() { 0.45 } else { 0.22 }));
     p.rect_stroke(ok_r, CornerRadius::same(5), Stroke::new(1.0, col.gamma_multiply(if enabled { 1.0 } else { 0.4 })), StrokeKind::Inside);
     p.text(ok_r.center(), Align2::CENTER_CENTER, format!("Confirm {}", side_word.to_lowercase()), mono(12.0), col.gamma_multiply(if enabled { 1.0 } else { 0.4 }));
-    let ok = match &ctl.env.blocked {
+    let ok = match &env.blocked {
         Some(why) => ok.on_hover_text(why.clone()),
         None => ok.on_hover_text("Send the entry with its stop and target attached"),
     };
@@ -662,15 +691,83 @@ fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, rect: Rect, pl
     p.rect_stroke(x_r, CornerRadius::same(5), Stroke::new(1.0, BORDER), StrokeKind::Inside);
     p.text(x_r.center(), Align2::CENTER_CENTER, "x", mono(12.0), MUTED);
     if xr.on_hover_text("Discard (Esc)").clicked() {
-        ctl.trade.draft = None;
+        trade.draft = None;
         return;
     }
     if ok.clicked() && enabled {
         out.confirm = Some((d.clone(), qty));
-        ctl.trade.draft = None;
+        trade.draft = None;
         return;
     }
-    ctl.trade.draft = Some(d);
+    trade.draft = Some(d);
+}
+
+/// The lines of orders already sent. They stay while the orders work; dragging one and letting go asks for
+/// the order to be moved (`out.modify`).
+pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect, tag_x: f32, lines: &[LiveLine], slot: usize, y: &dyn Fn(f64) -> f32, price_at: &dyn Fn(f32) -> f64, out: &mut ChartOut) {
+    for l in lines {
+        let drag_id = ui.id().with(("live", slot, l.id));
+        let moved: Option<f64> = ui.data(|d| d.get_temp(drag_id));
+        let price = moved.unwrap_or(l.price);
+        let yy = y(price);
+        let movable = !(l.kind == LegKind::Entry && l.filled);
+        if yy < plot.min.y - 4.0 || yy > plot.max.y + 4.0 {
+            continue;
+        }
+        let long = l.side == Side::Buy;
+        let dir = if long { 1.0 } else { -1.0 };
+        let col = match l.kind {
+            LegKind::Entry => BLUE,
+            LegKind::Target => TARGET_COL,
+            LegKind::Stop => STOP_COL,
+        };
+        if movable {
+            let hit = Rect::from_min_max(Pos2::new(plot.min.x, yy - 5.0), Pos2::new(plot.max.x, yy + 5.0));
+            let r = ui.interact(hit, drag_id.with("hit"), Sense::drag());
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if r.dragged() {
+                if let Some(q) = r.interact_pointer_pos() {
+                    let tk = tick(price.max(0.01));
+                    let v = ((price_at(q.y.clamp(plot.min.y, plot.max.y)) / tk).round() * tk).max(tk);
+                    ui.data_mut(|d| d.insert_temp(drag_id, v));
+                }
+            }
+            if r.drag_stopped() {
+                if let Some(v) = moved {
+                    if (v - l.price).abs() > 1e-9 {
+                        out.modify = Some((l.id, v));
+                    }
+                }
+                ui.data_mut(|d| d.remove_temp::<f64>(drag_id));
+            }
+        }
+        let yy = y(price);
+        let name = match l.kind {
+            LegKind::Entry if l.filled => "POSITION",
+            LegKind::Entry => if long { "BUY" } else { "SELL" },
+            LegKind::Target => "TARGET",
+            LegKind::Stop => "STOP",
+        };
+        let label = match l.kind {
+            LegKind::Entry => format!("{name} {} @ {}", l.qty, fmt_price(price)),
+            _ => format!("{name} {} · {}", fmt_price(price), money_text((price - l.entry) * l.qty * dir)),
+        };
+        let mut x = plot.min.x;
+        while x < plot.max.x {
+            pc.line_segment([Pos2::new(x, yy), Pos2::new((x + 6.0).min(plot.max.x), yy)], Stroke::new(1.3, col));
+            x += 10.0;
+        }
+        let tag = Rect::from_center_size(Pos2::new(tag_x, yy), Vec2::new(52.0, 18.0));
+        p.rect_filled(tag, CornerRadius::same(3), col);
+        p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price), mono(13.0), BG);
+        let galley = pc.layout_no_wrap(label, mono(12.0), col);
+        let box_r = Rect::from_center_size(Pos2::new(plot.max.x - 8.0 - galley.size().x / 2.0 - 6.0, yy), galley.size() + Vec2::new(12.0, 6.0));
+        pc.rect_filled(box_r, CornerRadius::same(4), CARD);
+        pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
+        pc.galley(box_r.min + Vec2::new(6.0, 3.0), galley, col);
+    }
 }
 
 pub fn typing_overlay(p: &egui::Painter, rect: Rect, typing: &str, hovered: bool) {

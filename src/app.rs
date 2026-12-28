@@ -69,6 +69,32 @@ struct Account {
     seen_execs: std::collections::HashSet<String>,
 }
 
+/// The lines to draw for `symbol`: the legs of every bracket still working. The entry line stays (as the
+/// position) while an exit works; a bracket whose entry was cancelled has no lines.
+fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], symbol: &str) -> Vec<crate::chart::LiveLine> {
+    use crate::chart::{LegKind, LiveLine};
+    let row = |id: i32| orders.iter().find(|o| o.id == id);
+    let open = |id: i32| row(id).is_none_or(|o| o.open);
+    let mut v = Vec::new();
+    for b in brackets.iter().filter(|b| b.symbol == symbol) {
+        let entry_open = open(b.entry.0);
+        let entry_filled = row(b.entry.0).is_some_and(|o| o.filled > 0.0);
+        if !entry_open && !entry_filled {
+            continue;
+        }
+        let kids: Vec<(LegKind, (i32, f64))> = [(LegKind::Target, b.target), (LegKind::Stop, b.stop)].into_iter().filter_map(|(k, l)| l.map(|l| (k, l))).filter(|(_, l)| open(l.0)).collect();
+        if !entry_open && kids.is_empty() {
+            continue;
+        }
+        let mk = |id, kind, price| LiveLine { id, kind, price, entry: b.entry.1, qty: b.qty, side: b.side, filled: !entry_open };
+        v.push(mk(b.entry.0, LegKind::Entry, b.entry.1));
+        for (k, l) in kids {
+            v.push(mk(l.0, k, l.1));
+        }
+    }
+    v
+}
+
 /// One line of the Orders tab.
 struct OrderRow {
     id: i32,
@@ -99,6 +125,7 @@ pub struct App {
     server_time: String,
     log: Vec<String>,
     note: String, // feedback in the settings screen
+    keymap_note: String,
     // live market data
     market: Market,
     feed_id: u64,
@@ -110,6 +137,7 @@ pub struct App {
     /// Shares held and average cost per share, by symbol.
     positions: std::collections::HashMap<String, (f64, f64)>,
     orders: Vec<OrderRow>,
+    brackets: Vec<crate::broker::BracketLegs>,
     ord: OrderUi,
     /// Detected bursts, newest first.
     bursts: Vec<crate::burst::Burst>,
@@ -159,23 +187,36 @@ impl App {
         }
     }
 
-    /// Chart hotkeys: modifier combinations only, so they never clash with typing a ticker.
-    /// F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel this symbol's orders.
-    fn handle_order_keys(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Workspace || self.conn != Conn::On || !self.cfg.orders.enabled {
+    /// A line of a sent order was dropped on a new price: check it still brackets the entry, then move the order.
+    fn modify_leg(&mut self, id: i32, px: f64) {
+        let Some(b) = self.brackets.iter_mut().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)) else { return };
+        let long = b.side == Side::Buy;
+        let (mut entry, mut target, mut stop) = (b.entry.1, b.target.map(|t| t.1), b.stop.map(|s| s.1));
+        if b.entry.0 == id {
+            entry = px;
+        } else if b.target.is_some_and(|t| t.0 == id) {
+            target = Some(px);
+        } else {
+            stop = Some(px);
+        }
+        let ok = target.is_none_or(|t| if long { t > entry } else { t < entry }) && stop.is_none_or(|s| if long { s < entry } else { s > entry });
+        let msg = if ok { None } else { Some("ORDER  not moved: the target and stop must stay on either side of the entry") };
+        if let Some(m) = msg {
+            self.log(m);
             return;
         }
-        let k = ctx.input(|i| {
-            if i.modifiers.any() {
-                return None;
-            }
-            [(egui::Key::F1, OrderReq::Buy), (egui::Key::F2, OrderReq::Sell), (egui::Key::F3, OrderReq::SellHalf), (egui::Key::F4, OrderReq::SellAll), (egui::Key::F5, OrderReq::Cancel)]
-                .into_iter()
-                .find(|(key, _)| i.key_pressed(*key))
-                .map(|(_, r)| r)
-        });
-        if k.is_some() {
-            self.ord.request = k;
+        if b.entry.0 == id {
+            b.entry.1 = px;
+        } else if let Some(t) = b.target.as_mut().filter(|t| t.0 == id) {
+            t.1 = px;
+        } else if let Some(s) = b.stop.as_mut().filter(|s| s.0 == id) {
+            s.1 = px;
+        }
+        if let Some(o) = self.orders.iter_mut().find(|o| o.id == id) {
+            o.limit = Some(px);
+        }
+        if let Some(h) = &self.handle {
+            let _ = h.commands.send(crate::broker::Command::ModifyOrder { id, price: px });
         }
     }
 
@@ -241,9 +282,27 @@ impl App {
         }
         self.tool = Tool::None;
         self.pending = None;
+        self.key_confirm = None;
+        match km.action {
+            crate::keymap::Action::Draft => {
+                self.trade.armed = if self.trade.armed == Some(km.side) { None } else { Some(km.side) };
+                self.trade.draft = None;
+                self.trade.key_wait = None;
+                self.key_wait = None;
+                return;
+            }
+            crate::keymap::Action::Cancel => {
+                self.trade.armed = None;
+                self.trade.draft = None;
+                self.trade.key_wait = None;
+                self.key_wait = None;
+                self.order_action(OrderAction::Cancel);
+                return;
+            }
+            crate::keymap::Action::Order => {}
+        }
         self.trade.armed = None;
         self.trade.draft = None;
-        self.key_confirm = None;
         if km.needs_chart() {
             self.trade.key_wait = Some(km.name.clone());
             self.key_wait = Some(km);
@@ -336,15 +395,6 @@ impl App {
     }
 
     fn handle_chart_keys(&mut self, ctx: &egui::Context, symbol: &str) {
-        let (arm_buy, arm_sell) = ctx.input(|i| (i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::B), i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::S)));
-        for (go, side) in [(arm_buy, Side::Buy), (arm_sell, Side::Sell)] {
-            if go {
-                self.trade.armed = if self.trade.armed == Some(side) { None } else { Some(side) };
-                self.trade.draft = None;
-                self.tool = Tool::None;
-                self.pending = None;
-            }
-        }
         let (esc, ctrl_h, ctrl_t, ctrl_del) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
@@ -391,6 +441,7 @@ impl App {
             detector: Default::default(),
             positions: std::collections::HashMap::new(),
             orders: Vec::new(),
+            brackets: Vec::new(),
             ord: OrderUi::default(),
             bursts: vec![],
             last_refresh: 0.0,
@@ -427,6 +478,7 @@ impl App {
             server_time: String::new(),
             log: vec![],
             note: String::new(),
+            keymap_note: String::new(),
             market: Market::default(),
             feed_id: 0,
             charts: vec![
@@ -765,6 +817,12 @@ impl App {
                         self.orders.remove(0);
                     }
                 }
+                BrokerEvent::BracketSent(b) => {
+                    self.brackets.push(b);
+                    if self.brackets.len() > 20 {
+                        self.brackets.remove(0);
+                    }
+                }
                 BrokerEvent::Commission { exec_id, amount } => {
                     if amount.is_finite() && amount < 1e9 && self.acct.seen_execs.insert(exec_id) {
                         self.acct.commissions += amount;
@@ -838,7 +896,6 @@ impl eframe::App for App {
         self.handle_typing(ctx);
         let sym = if self.conn == Conn::On { self.market.symbol.clone() } else { "ABCD".to_string() };
         self.handle_chart_keys(ctx, &sym);
-        self.handle_order_keys(ctx);
         self.handle_keymaps(ctx);
         self.persist_layout(ctx);
         egui::Panel::top("banner")
@@ -902,7 +959,7 @@ impl eframe::App for App {
                 if let Some(st) = egui::containers::panel::PanelState::load(ctx, root.scope_id().with(scan_id)) {
                     self.layout.scanner_w = st.size().x;
                 }
-                let (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm, price_click) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
+                let (picked, hover, annots_changed, mut order_act, save_orders_cfg, bracket_confirm, price_click, modify_req) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
                     let h = ui.available_height();
                     let gap = 12.0;
                     let top_h = (h * self.layout.top_frac).clamp(100.0, (h - gap - 160.0).max(100.0)).round();
@@ -941,6 +998,8 @@ impl eframe::App for App {
                     };
                     let mut bracket_confirm: Option<(Draft, f64)> = None;
                     let mut price_click: Option<f64> = None;
+                    let mut cancel_orders = false;
+                    let mut modify_req: Option<(i32, f64)> = None;
                     let trade_env = {
                         let o = &self.cfg.orders;
                         let held = self.positions.get(&self.market.symbol).map(|p| p.0).unwrap_or(0.0);
@@ -961,16 +1020,23 @@ impl eframe::App for App {
                     let mut save_orders_cfg = false;
                     let tape_data: Option<Vec<(f64, f64, TapeSide)>> =
                         if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None };
+                    let live_lines = live_lines_for(&self.brackets, &self.orders, &symbol);
                     let mut ctl_annots = self.annots.entry(symbol.clone()).or_default();
                     // Row 1: 1m 48% | 5m 26% | 1D 26%
                     row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
                         if i == 0 {
-                            let (p, h) = self.ec1.show(ui, &symbol, tfs[0], charts[0]);
-                            picked[0] = p;
-                            hover |= h;
+                            let o = self.ec1.show(ui, &symbol, tfs[0], charts[0], &mut self.trade, &trade_env, &live_lines);
+                            picked[0] = o.picked;
+                            hover |= o.hover;
+                            if o.confirm.is_some() {
+                                bracket_confirm = o.confirm;
+                            }
+                            price_click = price_click.or(o.price_click);
+                            cancel_orders |= o.cancel_orders;
+                            modify_req = modify_req.or(o.modify);
                             return;
                         }
-                        let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
+                        let mut ctl = ChartCtl { live: &live_lines, trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
                         let o = chart_card(ui, i, tfs[i], &symbol, charts[i], &note, &typing, &mut ctl);
                         picked[i] = o.picked;
                         hover |= o.hovered;
@@ -979,6 +1045,7 @@ impl eframe::App for App {
                             bracket_confirm = o.confirm;
                         }
                         price_click = price_click.or(o.price_click);
+                        modify_req = modify_req.or(o.modify);
                     });
                     // Drag the strip between the two rows to change their heights.
                     let (strip, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), gap), Sense::drag());
@@ -989,7 +1056,7 @@ impl eframe::App for App {
                     // Row 2: 10s 48% | depth 38% | T&S 14%
                     row(ui, "mid", mid_h, &mut self.layout.mid_cols, |ui, i| match i {
                         0 => {
-                            let mut ctl = ChartCtl { trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
+                            let mut ctl = ChartCtl { live: &live_lines, trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
                             let o = chart_card(ui, 3, tfs[3], &symbol, charts[3], &note, &typing, &mut ctl);
                             picked[3] = o.picked;
                             hover |= o.hovered;
@@ -998,6 +1065,7 @@ impl eframe::App for App {
                                 bracket_confirm = o.confirm;
                             }
                             price_click = price_click.or(o.price_click);
+                            modify_req = modify_req.or(o.modify);
                         }
                         1 => {
                             egui::Panel::bottom("order_panel").resizable(false).show_separator_line(false).frame(egui::Frame::NONE).show_inside(ui, |ui| {
@@ -1009,11 +1077,17 @@ impl eframe::App for App {
                         }
                         _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
                     });
-                    (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm, price_click)
+                    if cancel_orders && order_act.is_none() && live {
+                        order_act = Some(OrderAction::Cancel);
+                    }
+                    (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm, price_click, modify_req)
                 }).inner;
                 self.chart_hover = hover;
                 if let Some(a) = order_act {
                     self.order_action(a);
+                }
+                if let Some((id, px)) = modify_req {
+                    self.modify_leg(id, px);
                 }
                 if let Some((d, qty)) = bracket_confirm {
                     self.send_bracket(d, qty);
@@ -1476,7 +1550,7 @@ impl App {
             });
         });
         section(ui, "Buy and sell buttons", |ui| {
-            srow(ui, "Price buffer", "BUY sends a limit at the ask plus this, SELL at the bid minus it (F1, F2).", |ui| {
+            srow(ui, "Price buffer", "BUY sends a limit at the ask plus this, SELL at the bid minus it. The built-in F1 to F4 keymaps start with this value as their offset; after that they are edited on the Keymaps page.", |ui| {
                 ui.add(egui::DragValue::new(&mut self.edit.orders.offset).range(0.0..=1.0).speed(0.005).prefix("$").fixed_decimals(3));
             });
             srow(ui, "Passive", "Join the near side instead of crossing the spread.", |ui| {
@@ -1494,8 +1568,8 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.edit.orders.stop_slack).range(0.0..=1.0).speed(0.005).prefix("$").fixed_decimals(3));
             });
         });
-        section(ui, "Built-in keys", |ui| {
-            for (k, d) in [("F1 / F2", "Buy / sell with the order panel size"), ("F3 / F4", "Sell half / sell all"), ("F5", "Cancel this symbol's open orders"), ("Ctrl+B / Ctrl+Shift+S", "Lay out a buy / sell bracket on a chart"), ("Ctrl+H / Ctrl+T / Ctrl+Delete", "Level, trend line, clear drawings")] {
+        section(ui, "Fixed keys", |ui| {
+            for (k, d) in [("F1-F5, Ctrl+B, Ctrl+Shift+S", "Order hotkeys: see the Keymaps page"), ("Ctrl+H / Ctrl+T / Ctrl+Delete", "Level, trend line, clear drawings (the other three charts)")] {
                 ui.horizontal(|ui| {
                     ui.add_sized([210.0, 18.0], egui::Label::new(RichText::new(k).font(mono(13.0))));
                     ui.label(RichText::new(d).size(12.0).color(MUTED));
@@ -1505,7 +1579,7 @@ impl App {
     }
 
     fn page_keymaps(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        page_title(ui, "Keymaps", "A key that places an order. Keys need Ctrl or Alt, or be a function key: plain letters type a ticker.");
+        page_title(ui, "Keymaps", "Every hotkey lives here, including the built-in ones. Keys need Ctrl or Alt, or be a function key: plain letters type a ticker.");
 
         // Recording: the next key combination pressed becomes the hotkey.
         if let Some(i) = self.recording {
@@ -1576,6 +1650,24 @@ impl App {
                 });
                 ui.add_space(4.0);
                 egui::Grid::new(("km", i)).num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Action").color(MUTED));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("kma", i)).selected_text(k.action.label()).show_ui(ui, |ui| {
+                            for t in crate::keymap::Action::ALL {
+                                ui.selectable_value(&mut k.action, t, t.label());
+                            }
+                        });
+                        ui.label(RichText::new(match k.action {
+                            crate::keymap::Action::Order => "sends the order described below",
+                            crate::keymap::Action::Draft => "arms a bracket on the 1-minute chart: click a price, drag the lines, confirm (size from the risk in Settings > Orders)",
+                            crate::keymap::Action::Cancel => "cancels the open orders of the symbol on screen",
+                        }).size(12.0).color(MUTED));
+                    });
+                    ui.end_row();
+                    let order = k.action == crate::keymap::Action::Order;
+                    if k.action == crate::keymap::Action::Cancel {
+                        return;
+                    }
                     ui.label(RichText::new("Side").color(MUTED));
                     ui.horizontal(|ui| {
                         for (s, c) in [(Side::Buy, GREEN), (Side::Sell, RED)] {
@@ -1587,6 +1679,9 @@ impl App {
                         }
                     });
                     ui.end_row();
+                    if !order {
+                        return;
+                    }
                     ui.label(RichText::new("Type").color(MUTED));
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt(("kmk", i)).selected_text(k.kind.label()).show_ui(ui, |ui| {
@@ -1672,7 +1767,12 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new(k.summary()).size(12.0).color(MUTED));
+                let summary = match k.action {
+                    crate::keymap::Action::Order => k.summary(),
+                    crate::keymap::Action::Draft => format!("{} bracket laid out on the chart", k.side.word()),
+                    crate::keymap::Action::Cancel => "Cancel this symbol's open orders".to_string(),
+                };
+                ui.label(RichText::new(summary).size(12.0).color(MUTED));
                 if let Some(p) = &hk_problem {
                     if k.enabled {
                         ui.label(RichText::new(p).size(12.0).color(if k.hotkey.is_empty() { AMBER } else { RED }));
@@ -1698,6 +1798,16 @@ impl App {
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new("Add keymap").min_size(Vec2::new(120.0, 30.0))).clicked() {
                 self.edit.keymaps.push(crate::keymap::KeyMap::default());
+            }
+            if ui.add(egui::Button::new("Restore built-in keys").min_size(Vec2::new(150.0, 30.0))).on_hover_text("Adds F1-F5, Ctrl+B and Ctrl+Shift+S back if they are missing (keys already in use are left alone)").clicked() {
+                let mut tmp = self.edit.clone();
+                let n = tmp.add_default_keymaps();
+                self.edit.keymaps = tmp.keymaps;
+                self.note.clear();
+                self.keymap_note = if n == 0 { "Nothing to restore".into() } else { format!("Restored {n}") };
+            }
+            if !self.keymap_note.is_empty() {
+                ui.label(RichText::new(&self.keymap_note).size(12.0).color(MUTED));
             }
             if !self.edit.orders.enabled {
                 ui.label(RichText::new("Order entry is off (Orders page): keymaps do nothing until it is on.").size(12.0).color(AMBER));

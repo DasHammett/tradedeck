@@ -170,7 +170,7 @@ Under the market depth. **Off by default**: tick Settings > Orders > "enable ord
 - **Sell half**, **Sell all** (the real position from TWS), **Cancel orders** (this client's open orders in the symbol).
 - **Passive**: buy at the bid / sell at the ask instead of crossing the spread. **IOC**: whatever does not fill at once is cancelled. **Confirm**: ask before sending (always on on a non-paper port).
 - Safety: a sell cannot be larger than the position (no accidental short, unless "allow short selling" is ticked), max shares and max dollars per order (defaults 5,000 shares, $10,000), orders on a non-paper port always ask first.
-- Hotkeys: F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel. With Confirm on, Enter sends and Esc cancels.
+- Hotkeys: all of them are keymaps (Settings > Keymaps), including the defaults F1 buy, F2 sell, F3 sell half, F4 sell all, F5 cancel orders, Ctrl+B / Ctrl+Shift+S chart bracket. Edit or delete them freely; "Restore built-in keys" adds missing ones back. With Confirm on, Enter sends and Esc cancels.
 - The position banner above the depth now shows the real position and its unrealised P&L. Order status and errors from TWS go to the Log tab (lines starting with `ORDER`).
 
 Not built yet: stop and take-profit orders, dragging order lines on the charts, an Orders / Positions tab filled with real data.
@@ -184,7 +184,7 @@ The Orders tab lists today's orders (newest first, with a Cancel button on worki
 ### Round 8: ask on the button, chart brackets
 
 - The BUY and SELL buttons show the plain ask and bid. The order is still a limit at the ask plus (or bid minus) the buffer, which is set in the order panel ("buffer $") and in Settings, and shown in the confirmation line.
-- Chart trading: Ctrl+B (buy) or Ctrl+Shift+S (sell), or the Buy / Sell buttons in a chart header. Click a price on any chart: the entry (blue), stop (orange) and target (green) lines appear. Drag any line; dragging the entry moves the whole bracket, Shift+drag moves the entry alone. The box at the entry shows the shares (risk per bracket divided by the stop distance, within the size limits), the dollars at risk and the R multiple. **Confirm** sends the entry with the stop and target attached; Esc or x discards.
+- Chart trading: the Ctrl+B / Ctrl+Shift+S keymaps, the Buy / Sell buttons (in the header of the 5m / 1D / 10s charts, in the top toolbar of the 1-minute egui-charts chart), or right-click > Buy / Sell bracket here on the 1-minute chart. The 1-minute chart's Cancel button discards a pending bracket, or cancels the symbol's working orders when nothing is pending. Click a price on any chart: the entry (blue), stop (orange) and target (green) lines appear. Drag any line; dragging the entry moves the whole bracket, Shift+drag moves the entry alone. The box at the entry shows the shares (risk per bracket divided by the stop distance, within the size limits), the dollars at risk and the R multiple. **Confirm** sends the entry with the stop and target attached; Esc or x discards.
 - The stop is a stop-limit (market stops are not accepted outside regular hours); its limit is "stop slack $" beyond the stop (Settings).
 - Not built yet: dragging the stop and target of an open position to modify the live orders.
 

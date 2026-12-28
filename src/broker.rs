@@ -50,6 +50,8 @@ pub enum BrokerEvent {
     Position { symbol: String, qty: f64, avg_cost: f64 },
     /// What an order is (sent once, when it is placed or first reported).
     OrderInfo { id: i32, symbol: String, side: String, qty: f64, limit: Option<f64>, kind: String },
+    /// A bracket was sent: the ids and prices of its legs, so the charts can keep its lines and move them.
+    BracketSent(BracketLegs),
     /// Commission and fees of one execution (the id lets the app count each only once).
     Commission { exec_id: String, amount: f64 },
 }
@@ -66,6 +68,45 @@ pub enum Command {
     CancelOrders(String),
     /// A ticket: a first order with an optional take-profit and stop-loss.
     Bracket(BracketRequest),
+    /// Move one leg of a sent bracket (entry, target or stop) to a new price.
+    ModifyOrder { id: i32, price: f64 },
+}
+
+/// The legs of a bracket that was sent.
+#[derive(Clone, Debug)]
+pub struct BracketLegs {
+    pub symbol: String,
+    pub side: crate::orders::Side,
+    pub qty: f64,
+    pub entry: (i32, f64),
+    pub target: Option<(i32, f64)>,
+    /// The stop's trigger price.
+    pub stop: Option<(i32, f64)>,
+}
+
+/// The orders sent as brackets, kept so a leg can be re-sent with a new price.
+fn legs() -> &'static std::sync::Mutex<std::collections::HashMap<i32, (Contract, ibapi::orders::Order)>> {
+    static LEGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i32, (Contract, ibapi::orders::Order)>>> = std::sync::OnceLock::new();
+    LEGS.get_or_init(Default::default)
+}
+
+/// `order` with its price moved to `price`: a limit's limit, a stop's trigger (a stop-limit keeps the
+/// distance between its trigger and its limit).
+fn repriced(order: &ibapi::orders::Order, price: f64) -> Option<ibapi::orders::Order> {
+    use ibapi::orders::OrderType;
+    let mut o = order.clone();
+    match order.order_type.as_ref()? {
+        OrderType::Limit => o.limit_price = Some(price),
+        OrderType::Stop => o.aux_price = Some(price),
+        OrderType::StopLimit => {
+            let gap = order.limit_price.unwrap_or(price) - order.aux_price.unwrap_or(price);
+            o.aux_price = Some(price);
+            o.limit_price = Some((price + gap).max(0.0001));
+        }
+        _ => return None,
+    }
+    o.transmit = true;
+    Some(o)
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +310,25 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
                 Command::SetSymbol(_) => {}
                 Command::Order(req) => place_order(&client, out, cfg, &account, &orders, &req),
                 Command::Bracket(req) => place_bracket(&client, out, cfg, &account, &orders, &req),
+                Command::ModifyOrder { id, price } => {
+                    if cfg.paper_only && !cfg.is_paper_port() {
+                        out.log("ORDER  refused: paper-only mode is on but the port is not a paper port");
+                    } else {
+                        let sent = legs().lock().ok().and_then(|m| m.get(&id).cloned());
+                        match sent.and_then(|(c, o)| repriced(&o, price).map(|n| (c, n))) {
+                            Some((c, n)) => match client.submit_order(id, &c, &n) {
+                                Ok(()) => {
+                                    out.log(format!("ORDER  #{id} moved to {price:.4}"));
+                                    if let Ok(mut m) = legs().lock() {
+                                        m.insert(id, (c, n));
+                                    }
+                                }
+                                Err(e) => out.log(format!("ORDER  #{id} could not be moved: {e}")),
+                            },
+                            None => out.log(format!("ORDER  #{id} cannot be moved (not a bracket leg of this session)")),
+                        }
+                    }
+                }
                 Command::CancelOrders(symbol) => {
                     let ids: Vec<i32> = orders.lock().map(|m| m.iter().filter(|(_, (s, open))| *open && *s == symbol).map(|(id, _)| *id).collect()).unwrap_or_default();
                     if ids.is_empty() {
@@ -717,9 +777,22 @@ fn place_bracket(client: &Client, out: &Out, cfg: &Config, account: &str, book: 
     };
     infos.push(BrokerEvent::OrderInfo { id: parent_id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: first_limit.or(Some(entry)), kind: req.kind.label().to_string() });
     let mut stop_limit = None;
+    // Both exits sit in one OCA group that reduces the other when one fills, with the block that routes one
+    // at a time. TWS would put them in a group by itself, but a non-blocking one: a target and a stop that
+    // trigger together can both execute and leave a short position.
+    let oca = if req.target.is_some() && req.stop.is_some() { Some(format!("TD{parent_id}")) } else { None };
+    let in_oca = |mut o: Order| {
+        if let Some(g) = &oca {
+            o.oca_group = g.clone();
+            o.oca_type = ibapi::orders::OcaType::ReduceWithBlock;
+        }
+        o
+    };
+    let mut leg_ids: (Option<(i32, f64)>, Option<(i32, f64)>) = (None, None);
     if let Some(t) = req.target {
         let id = client.next_order_id();
-        batch.push((id, Order { order_id: id, parent_id, order_type: Some(OrderType::Limit), limit_price: Some(t), transmit: false, ..base(exit_action) }));
+        batch.push((id, in_oca(Order { order_id: id, parent_id, order_type: Some(OrderType::Limit), limit_price: Some(t), transmit: false, ..base(exit_action) })));
+        leg_ids.0 = Some((id, t));
         infos.push(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: exit_side.word().to_string(), qty: req.qty, limit: Some(t), kind: "LMT TARGET".into() });
     }
     if let Some(sp) = req.stop {
@@ -727,7 +800,8 @@ fn place_bracket(client: &Client, out: &Out, cfg: &Config, account: &str, book: 
         let slack = req.stop_slack.max(0.0);
         let lim = (if long { sp - slack } else { sp + slack }).max(0.0001);
         stop_limit = Some(lim);
-        batch.push((id, Order { order_id: id, parent_id, order_type: Some(OrderType::StopLimit), aux_price: Some(sp), limit_price: Some(lim), transmit: false, ..base(exit_action) }));
+        batch.push((id, in_oca(Order { order_id: id, parent_id, order_type: Some(OrderType::StopLimit), aux_price: Some(sp), limit_price: Some(lim), transmit: false, ..base(exit_action) })));
+        leg_ids.1 = Some((id, sp));
         infos.push(BrokerEvent::OrderInfo { id, symbol: req.symbol.clone(), side: exit_side.word().to_string(), qty: req.qty, limit: Some(sp), kind: "STP LMT".into() });
     }
     // The last order of the batch releases the whole group.
@@ -745,9 +819,15 @@ fn place_bracket(client: &Client, out: &Out, cfg: &Config, account: &str, book: 
                     m.insert(*id, (req.symbol.clone(), true));
                 }
             }
+            if let Ok(mut m) = legs().lock() {
+                for (id, o) in &batch {
+                    m.insert(*id, (contract.clone(), o.clone()));
+                }
+            }
             for i in infos {
                 out.send(i);
             }
+            out.send(BrokerEvent::BracketSent(BracketLegs { symbol: req.symbol.clone(), side: req.side, qty: req.qty, entry: (parent_id, entry), target: leg_ids.0, stop: leg_ids.1 }));
             out.log(format!("ORDER  #{:?} {} {} {} {} target {:?} stop {:?} (stop limit {:?}) sent to account {account}", ids, req.side.word(), req.qty, req.symbol, req.kind.label(), req.target, req.stop, stop_limit));
         }
         Err(e) => out.log(format!("ORDER  {} was not sent: {e}", req.symbol)),
@@ -781,6 +861,9 @@ fn order_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, book: &OrderBo
                     out.send(BrokerEvent::OrderStatus { id: st.order_id, symbol, status: format!("{:?}", st.status), filled: st.filled, remaining: st.remaining, avg_price: st.average_fill_price, terminal });
                 }
                 Ok(SubscriptionItem::Data(OrderUpdate::OpenOrder(d))) => {
+                    if !d.order_state.warning_text.is_empty() || !d.order_state.reject_reason.is_empty() {
+                        out.log(format!("ORDER  #{} {} TWS says: {} {}", d.order.order_id, d.contract.symbol, d.order_state.warning_text, d.order_state.reject_reason));
+                    }
                     if let Ok(mut m) = book.lock() {
                         m.entry(d.order.order_id).or_insert((d.contract.symbol.to_string(), true));
                     }
@@ -1017,6 +1100,14 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                             }
                         }
                         out.log(format!("ORDER  #{pid} {} {} {} {} target {:?} stop {:?} sent (simulated)", req.side.word(), req.qty, req.symbol, req.kind.label(), req.target, req.stop));
+                        out.send(BrokerEvent::BracketSent(BracketLegs {
+                            symbol: req.symbol.clone(),
+                            side: req.side,
+                            qty: req.qty,
+                            entry: (pid, entry),
+                            target: req.target.map(|t| (kids[0], t)),
+                            stop: req.stop.map(|s| (*kids.last().unwrap(), s)),
+                        }));
                         // Limit entries fill at once; other types stay working in the simulator.
                         if matches!(req.kind, EntryKind::Limit(_)) {
                             let signed = if req.side == Side::Buy { req.qty } else { -req.qty };
@@ -1038,6 +1129,9 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                             out.send(BrokerEvent::OrderStatus { id, symbol: req.symbol.clone(), status: "Submitted".into(), filled: 0.0, remaining: req.qty, avg_price: None, terminal: false });
                             sim_working.push((id, req.symbol.clone(), req.qty));
                         }
+                    }
+                    Command::ModifyOrder { id, price } => {
+                        out.log(format!("ORDER  #{id} moved to {price:.4} (simulated)"));
                     }
                     Command::CancelOrders(sym) => {
                         let (mine, rest): (Vec<_>, Vec<_>) = sim_working.drain(..).partition(|(_, s, _)| *s == sym);
@@ -1139,5 +1233,28 @@ mod tests {
         // cache older than the window: download the whole window again
         assert_eq!(history_duration(Tf::M1, Some(2 * 86_400)).to_string(), "1 D");
         assert_eq!(history_duration(Tf::D1, Some(200 * 86_400)).to_string(), "3 M");
+    }
+}
+
+#[cfg(test)]
+mod leg_tests {
+    use super::*;
+    use ibapi::orders::{Order, OrderType};
+
+    #[test]
+    fn moving_a_stop_limit_keeps_its_gap() {
+        let o = Order { order_type: Some(OrderType::StopLimit), aux_price: Some(5.00), limit_price: Some(4.95), transmit: false, ..Default::default() };
+        let n = repriced(&o, 5.20).unwrap();
+        assert_eq!(n.aux_price, Some(5.20));
+        assert!((n.limit_price.unwrap() - 5.15).abs() < 1e-9);
+        assert!(n.transmit);
+    }
+
+    #[test]
+    fn moving_a_limit_changes_only_the_limit() {
+        let o = Order { order_type: Some(OrderType::Limit), limit_price: Some(6.0), ..Default::default() };
+        assert_eq!(repriced(&o, 6.3).unwrap().limit_price, Some(6.3));
+        let t = Order { order_type: Some(OrderType::TrailingStop), ..Default::default() };
+        assert!(repriced(&t, 1.0).is_none());
     }
 }

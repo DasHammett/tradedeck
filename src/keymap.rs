@@ -32,6 +32,30 @@ impl Kind {
     }
 }
 
+/// What a hotkey does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Action {
+    /// Send the configured order.
+    #[default]
+    Order,
+    /// Arm a bracket on the chart for this side: click a price, drag the lines, confirm.
+    Draft,
+    /// Cancel this symbol's working orders.
+    Cancel,
+}
+
+impl Action {
+    pub const ALL: [Action; 3] = [Action::Order, Action::Draft, Action::Cancel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Order => "Send order",
+            Action::Draft => "Chart bracket",
+            Action::Cancel => "Cancel orders",
+        }
+    }
+}
+
 /// How many shares a keymap order is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SizeKind {
@@ -99,6 +123,7 @@ impl Default for Bracket {
 pub struct KeyMap {
     pub enabled: bool,
     pub name: String,
+    pub action: Action,
     /// For example "Ctrl+Shift+B" or "F7". Empty until recorded.
     pub hotkey: String,
     pub side: Side,
@@ -115,7 +140,7 @@ pub struct KeyMap {
 
 impl Default for KeyMap {
     fn default() -> Self {
-        Self { enabled: true, name: "New order".into(), hotkey: String::new(), side: Side::Buy, kind: Kind::Limit, offset: 2.0, price: Source::Ask, size: SizeKind::Panel, size_value: 100.0, bracket: Bracket::default() }
+        Self { enabled: true, name: "New order".into(), action: Action::Order, hotkey: String::new(), side: Side::Buy, kind: Kind::Limit, offset: 2.0, price: Source::Ask, size: SizeKind::Panel, size_value: 100.0, bracket: Bracket::default() }
     }
 }
 
@@ -135,9 +160,25 @@ impl<'de> Deserialize<'de> for Side {
     }
 }
 
-/// Keys the app already uses.
-const RESERVED: [&str; 8] = ["F1", "F2", "F3", "F4", "F5", "Ctrl+B", "Ctrl+Shift+S", "Ctrl+H"];
-const RESERVED_MORE: [&str; 2] = ["Ctrl+T", "Ctrl+Delete"];
+/// Keys the old painter charts still use for their drawing tools.
+const RESERVED: [&str; 3] = ["Ctrl+H", "Ctrl+T", "Ctrl+Delete"];
+
+/// The hotkeys that used to be built in, now ordinary (editable) keymaps. `buffer` is the price buffer
+/// in dollars from Settings > Orders.
+pub fn default_keymaps(buffer: f64) -> Vec<KeyMap> {
+    let cents = (buffer * 100.0).round().max(0.0);
+    let base = KeyMap { offset: cents, ..KeyMap::default() };
+    let sell = |name: &str, key: &str, size: SizeKind, v: f64| KeyMap { name: name.into(), hotkey: key.into(), side: Side::Sell, price: Source::Bid, size, size_value: v, ..base.clone() };
+    vec![
+        KeyMap { name: "Buy".into(), hotkey: "F1".into(), ..base.clone() },
+        sell("Sell", "F2", SizeKind::Panel, 100.0),
+        sell("Sell half", "F3", SizeKind::Percent, 50.0),
+        sell("Sell all", "F4", SizeKind::Percent, 100.0),
+        KeyMap { name: "Cancel orders".into(), hotkey: "F5".into(), action: Action::Cancel, ..base.clone() },
+        KeyMap { name: "Buy bracket on chart".into(), hotkey: "Ctrl+B".into(), action: Action::Draft, ..base.clone() },
+        KeyMap { name: "Sell bracket on chart".into(), hotkey: "Ctrl+Shift+S".into(), action: Action::Draft, side: Side::Sell, price: Source::Bid, ..base },
+    ]
+}
 
 /// A key plus modifiers, written like "Ctrl+Shift+F7".
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,7 +232,7 @@ impl Hotkey {
             return Some("Esc and Enter are used for cancel and confirm".into());
         }
         let t = self.text();
-        if RESERVED.contains(&t.as_str()) || RESERVED_MORE.contains(&t.as_str()) {
+        if RESERVED.contains(&t.as_str()) {
             return Some(format!("{t} is already used by the app"));
         }
         None
@@ -407,9 +448,35 @@ mod tests {
         assert_eq!(h.text(), "Ctrl+Shift+F7");
         assert!(h.problem().is_none());
         assert!(Hotkey::parse("B").unwrap().problem().is_some());
-        assert!(Hotkey::parse("F2").unwrap().problem().is_some());
-        assert!(Hotkey::parse("Ctrl+B").unwrap().problem().is_some());
+        assert!(Hotkey::parse("F2").unwrap().problem().is_none());
+        assert!(Hotkey::parse("Ctrl+B").unwrap().problem().is_none());
+        assert!(Hotkey::parse("Ctrl+H").unwrap().problem().is_some());
         assert!(Hotkey::parse("F8").unwrap().problem().is_none());
         assert!(Hotkey::parse("Ctrl+Nonsense").is_none());
+    }
+
+    #[test]
+    fn the_default_keymaps_are_valid_unique_and_reproduce_the_old_keys() {
+        let d = default_keymaps(0.02);
+        let mut seen = Vec::new();
+        for k in &d {
+            let h = Hotkey::parse(&k.hotkey).unwrap();
+            assert!(h.problem().is_none(), "{}", k.name);
+            assert!(!seen.contains(&h.text()));
+            seen.push(h.text());
+        }
+        assert_eq!(d[0].resolve(&q(), 0.05).unwrap().kind, EntryKind::Limit(5.74)); // F1: ask + 2c
+        assert_eq!(d[1].resolve(&q(), 0.05).unwrap().kind, EntryKind::Limit(5.68)); // F2: bid - 2c
+        assert_eq!(d[2].quantity(5.0, (false, 100.0), 301.0), 150.0);
+        assert_eq!(d[3].quantity(5.0, (false, 100.0), 301.0), 301.0);
+        assert_eq!(d[4].action, Action::Cancel);
+        assert_eq!((d[5].action, d[5].side), (Action::Draft, Side::Buy));
+        assert_eq!((d[6].action, d[6].side), (Action::Draft, Side::Sell));
+    }
+
+    #[test]
+    fn keymaps_saved_before_the_action_field_still_load_as_orders() {
+        let k: KeyMap = serde_json::from_str(r#"{"name":"x","hotkey":"F7"}"#).unwrap();
+        assert_eq!(k.action, Action::Order);
     }
 }

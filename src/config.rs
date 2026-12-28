@@ -37,6 +37,8 @@ pub struct Config {
     pub orders: crate::orders::OrderCfg,
     /// User-defined order hotkeys.
     pub keymaps: Vec<crate::keymap::KeyMap>,
+    /// The built-in hotkeys (F1-F5, Ctrl+B, Ctrl+Shift+S) were added to `keymaps` once; deleted ones stay deleted.
+    pub keymaps_seeded: bool,
     /// Weight of volume per minute in the final ranking.
     pub scan_vol_weight: f32,
     /// Rows trading less than this many dollars per minute are hidden.
@@ -91,6 +93,7 @@ impl Default for Config {
             burst: crate::burst::BurstParams::default(),
             orders: crate::orders::OrderCfg::default(),
             keymaps: Vec::new(),
+            keymaps_seeded: false,
             scan_vol_weight: 2.0,
             scan_min_dollar_min: 5000.0,
             enrich: true,
@@ -165,10 +168,29 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        Self::path()
+        let mut cfg: Self = Self::path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if !cfg.keymaps_seeded {
+            cfg.add_default_keymaps();
+            cfg.keymaps_seeded = true;
+        }
+        cfg
+    }
+
+    /// Adds the built-in hotkeys that are not there yet (same hotkey already taken, or same name, means
+    /// it is left alone). Returns how many were added.
+    pub fn add_default_keymaps(&mut self) -> usize {
+        let mut added = 0;
+        for k in crate::keymap::default_keymaps(self.orders.offset) {
+            if self.keymaps.iter().any(|e| e.hotkey == k.hotkey || e.name == k.name) {
+                continue;
+            }
+            self.keymaps.push(k);
+            added += 1;
+        }
+        added
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
