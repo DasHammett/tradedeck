@@ -60,6 +60,8 @@ pub struct TradeUi {
     /// A hotkey order is waiting for a click on a chart price (the text says which order).
     pub key_wait: Option<String>,
     pub draft: Option<Draft>,
+    /// A click while Sell was armed: sell the position with a plain limit order at this price (no bracket).
+    pub sell_at: Option<f64>,
 }
 
 /// What the chart needs to size and allow a bracket.
@@ -502,9 +504,12 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
                 let tk = tick(candles[n - 1].c);
                 let r2 = |v: f64| (v / tk).round() * tk;
                 let entry = r2(price_at(q.y));
-                let dist = r2(((ph - pl) * 0.1).max(tk * 5.0));
-                let sg = if side == Side::Buy { 1.0 } else { -1.0 };
-                ctl.trade.draft = Some(Draft { symbol: symbol.to_string(), slot, side, entry, stop: r2(entry - sg * dist), tp: r2(entry + sg * 2.0 * dist) });
+                if side == Side::Sell {
+                    ctl.trade.sell_at = Some(entry);
+                } else {
+                    let dist = r2(((ph - pl) * 0.1).max(tk * 5.0));
+                    ctl.trade.draft = Some(Draft { symbol: symbol.to_string(), slot, side, entry, stop: r2(entry - dist), tp: r2(entry + 2.0 * dist) });
+                }
                 ctl.trade.armed = None;
             }
         }
@@ -654,7 +659,8 @@ pub fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect
         p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price), mono(13.0), BG);
         if !label.is_empty() {
             let galley = pc.layout_no_wrap(label, mono(12.0), col);
-            let box_r = Rect::from_center_size(Pos2::new(plot.max.x - 8.0 - galley.size().x / 2.0 - 6.0, yy), galley.size() + Vec2::new(12.0, 6.0));
+            // Labels sit at the left (past the entry box), so the newest bars on the right stay visible.
+            let box_r = Rect::from_min_size(Pos2::new(plot.min.x + 6.0 + 188.0 + 8.0, yy - galley.size().y / 2.0 - 3.0), galley.size() + Vec2::new(12.0, 6.0));
             pc.rect_filled(box_r, CornerRadius::same(4), CARD);
             pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
             pc.galley(box_r.min + Vec2::new(6.0, 3.0), galley, col);
@@ -763,7 +769,7 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
         p.rect_filled(tag, CornerRadius::same(3), col);
         p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price), mono(13.0), BG);
         let galley = pc.layout_no_wrap(label, mono(12.0), col);
-        let box_r = Rect::from_center_size(Pos2::new(plot.max.x - 8.0 - galley.size().x / 2.0 - 6.0, yy), galley.size() + Vec2::new(12.0, 6.0));
+        let box_r = Rect::from_min_size(Pos2::new(plot.min.x + 8.0, yy - galley.size().y / 2.0 - 3.0), galley.size() + Vec2::new(12.0, 6.0));
         pc.rect_filled(box_r, CornerRadius::same(4), CARD);
         pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
         pc.galley(box_r.min + Vec2::new(6.0, 3.0), galley, col);

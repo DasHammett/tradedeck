@@ -239,6 +239,36 @@ impl App {
         }
     }
 
+    /// Sell on a chart: one limit order for the whole position at `px`, no stop or target.
+    fn sell_position_at(&mut self, px: f64) {
+        let symbol = self.market.symbol.clone();
+        if self.conn != Conn::On || symbol.is_empty() {
+            self.ord.msg = "Connect to TWS first".into();
+            return;
+        }
+        if !self.cfg.orders.enabled {
+            self.ord.msg = "Order entry is off (Settings > Orders)".into();
+            return;
+        }
+        if self.cfg.paper_only && !self.cfg.is_paper_port() {
+            self.ord.msg = "Paper only is on and the port is not a paper port".into();
+            return;
+        }
+        let held = self.positions.get(&symbol).map(|p| p.0).unwrap_or(0.0).floor();
+        if held < 1.0 {
+            self.ord.msg = format!("No {symbol} position to sell");
+            self.log(&format!("ORDER  sell {symbol}: no position"));
+            return;
+        }
+        let req = crate::broker::BracketRequest { symbol: symbol.clone(), side: Side::Sell, qty: held, kind: crate::orders::EntryKind::Limit(px), target: None, stop: None, stop_slack: self.cfg.orders.stop_slack };
+        let text = format!("Sell {held} {symbol} @ {}", fmt_price(px));
+        if self.cfg.orders.confirm || !self.cfg.is_paper_port() {
+            self.key_confirm = Some((req, text));
+        } else {
+            self.send_keymap(req, text);
+        }
+    }
+
     fn send_bracket(&mut self, d: Draft, qty: f64) {
         let line = format!("ORDER  bracket requested: {} {} {} @ {} stop {} target {}", d.side.word(), qty, d.symbol, fmt_price(d.entry), fmt_price(d.stop), fmt_price(d.tp));
         self.log(&line);
@@ -258,7 +288,7 @@ impl App {
 
     /// Fires the keymap whose key combination was just pressed.
     fn handle_keymaps(&mut self, ctx: &egui::Context) {
-        if self.screen != Screen::Workspace || self.cfg.keymaps.is_empty() || ctx.egui_wants_keyboard_input() {
+        if self.screen != Screen::Workspace || self.cfg.keymaps.is_empty() || (ctx.egui_wants_keyboard_input() && !self.ec1.focused) {
             return;
         }
         let hit = ctx.input(|i| {
@@ -672,7 +702,7 @@ impl App {
             self.typing.clear();
             return;
         }
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() && !self.ec1.focused {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -1097,6 +1127,9 @@ impl eframe::App for App {
                     if let Some(km) = self.key_wait.take() {
                         self.complete_keymap(&km, Some(px));
                     }
+                }
+                if let Some(px) = self.trade.sell_at.take() {
+                    self.sell_position_at(px);
                 }
                 if self.trade.key_wait.is_none() {
                     self.key_wait = None;

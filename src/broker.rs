@@ -316,11 +316,26 @@ fn run(cfg: &Config, stop: &Arc<AtomicBool>, out: &Out, commands: Receiver<Comma
                     } else {
                         let sent = legs().lock().ok().and_then(|m| m.get(&id).cloned());
                         match sent.and_then(|(c, o)| repriced(&o, price).map(|n| (c, n))) {
-                            Some((c, n)) => match client.submit_order(id, &c, &n) {
-                                Ok(()) => {
-                                    out.log(format!("ORDER  #{id} moved to {price:.4}"));
+                            Some((c, n)) => match client.place_order(id, &c, &n) {
+                                Ok(sub) => {
+                                    out.log(format!("ORDER  #{id} move to {price:.4} sent"));
                                     if let Ok(mut m) = legs().lock() {
                                         m.insert(id, (c, n));
+                                    }
+                                    // TWS answers a refused change with a notice: show it for a moment.
+                                    let until = std::time::Instant::now() + Duration::from_millis(800);
+                                    while std::time::Instant::now() < until {
+                                        while let Some(item) = sub.try_next() {
+                                            match item {
+                                                Ok(SubscriptionItem::Notice(n)) => out.log(format!("ORDER  #{id} TWS: {n:?}")),
+                                                Err(e) => out.log(format!("ORDER  #{id} change failed: {e}")),
+                                                Ok(SubscriptionItem::Data(ibapi::orders::PlaceOrder::OpenOrder(d))) => {
+                                                    out.log(format!("ORDER  #{id} now {:?} limit {:?} stop {:?} {} {}", d.order.order_type, d.order.limit_price, d.order.aux_price, d.order_state.warning_text, d.order_state.reject_reason));
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        std::thread::sleep(Duration::from_millis(50));
                                     }
                                 }
                                 Err(e) => out.log(format!("ORDER  #{id} could not be moved: {e}")),

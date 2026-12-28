@@ -40,6 +40,10 @@ const TOOLS_SCALE: f32 = 0.7;
 const TOOLS_W: f32 = LIB_TOOLS_W * TOOLS_SCALE + 4.0;
 
 pub struct EcChart {
+    /// The chart has keyboard focus (after a click): hotkeys and ticker typing must still work then.
+    pub focused: bool,
+    /// The studies as last written to disk.
+    saved_studies: String,
     chart: Chart,
     /// Symbol and timeframe the chart currently shows.
     symbol: String,
@@ -123,6 +127,10 @@ fn settings_path() -> Option<PathBuf> {
     store_dir().map(|d| d.join("chart-settings.json"))
 }
 
+fn studies_path() -> Option<PathBuf> {
+    store_dir().map(|d| d.join("studies.json"))
+}
+
 fn write_file(path: Option<PathBuf>, text: &str) {
     if let Some(path) = path {
         if let Some(dir) = path.parent() {
@@ -157,7 +165,7 @@ impl EcChart {
             top.host_entries.push(ToolbarEntry::new(id, label));
         }
         menus.host_entries.push(HostMenuEntry::new("bracket_buy", "Buy bracket here").when(|c| matches!(c.target, RightClickTarget::Background { .. } | RightClickTarget::Element { .. }) && c.price.is_finite()));
-        menus.host_entries.push(HostMenuEntry::new("bracket_sell", "Sell bracket here").when(|c| matches!(c.target, RightClickTarget::Background { .. } | RightClickTarget::Element { .. }) && c.price.is_finite()));
+        menus.host_entries.push(HostMenuEntry::new("bracket_sell", "Sell here").when(|c| matches!(c.target, RightClickTarget::Background { .. } | RightClickTarget::Element { .. }) && c.price.is_finite()));
 
         let mut chart = Chart::new(BarData::from_bars(Vec::new()));
         chart.set_tooltip_enabled(false); // no hover readout box
@@ -169,7 +177,26 @@ impl EcChart {
             }
         }
 
+        // The studies (indicators) the user added, with their inputs and styles.
+        let mut saved_studies = String::new();
+        if let Some(text) = studies_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            if let Ok(list) = serde_json::from_str::<Vec<egui_charts::studies::StudyTemplate>>(&text) {
+                for t in list {
+                    if let Ok(ind) = t.create() {
+                        chart.add_indicator(ind);
+                    }
+                }
+            }
+        }
+        if let Ok(j) = serde_json::to_string(&chart.indicators().map(|(_, i)| egui_charts::studies::StudyTemplate::from_study(i)).collect::<Vec<_>>()) {
+            saved_studies = j;
+        }
+        // The countdown to the bar's close needs a clock; the computer's is close enough.
+        chart.set_server_time(Some(chrono::Utc::now()));
+
         Self {
+            focused: false,
+            saved_studies,
             chart,
             symbol: String::new(),
             tf: None,
@@ -235,7 +262,9 @@ impl EcChart {
     fn sync(&mut self, symbol: &str, tf: Tf, candles: &[Candle]) {
         let (Some(first), Some(last)) = (candles.first(), candles.last()) else { return };
         let demo = last.t < 1_000_000_000;
-        let changed = self.symbol != symbol || self.tf != Some(tf) || self.first_t != first.t || last.t < self.last_t;
+        // A history that starts later than before is just the rolling window sliding as bars are added: that is
+        // not a reload (reloading re-centres the view), only older data or another symbol/timeframe is.
+        let changed = self.symbol != symbol || self.tf != Some(tf) || first.t < self.first_t || last.t < self.last_t;
         if changed {
             let symbol_changed = self.symbol != symbol;
             if symbol_changed {
@@ -263,6 +292,7 @@ impl EcChart {
         for c in &candles[from..] {
             self.chart.update(SeriesId::MAIN, bar(self.stamp(c, demo, tf), c));
         }
+        self.first_t = first.t;
         self.last_t = last.t;
     }
 
@@ -299,6 +329,15 @@ impl EcChart {
     /// Lays out a bracket for `side` with its entry at `price`; the stop and target start a tenth of the
     /// visible price range away (at least five ticks), the target twice as far as the stop.
     fn new_draft(&mut self, trade: &mut TradeUi, symbol: &str, side: Side, price: f64) {
+        if side == Side::Sell {
+            // Long-only: Sell is a plain limit sell of the position at the clicked price.
+            let tk = tick(price.max(0.01));
+            trade.sell_at = Some((price / tk).round() * tk);
+            trade.armed = None;
+            trade.draft = None;
+            trade.key_wait = None;
+            return;
+        }
         let m = self.chart.get_chart_mapping();
         let tk = tick(price.max(0.01));
         let r2 = |v: f64| (v / tk).round() * tk;
@@ -310,6 +349,17 @@ impl EcChart {
         trade.armed = None;
         trade.key_wait = None;
         self.chart.drawings_mut().set_active_tool(None);
+    }
+
+    /// Writes the studies when they changed (added, removed, or their settings applied).
+    fn persist_studies(&mut self) {
+        let list: Vec<egui_charts::studies::StudyTemplate> = self.chart.indicators().map(|(_, i)| egui_charts::studies::StudyTemplate::from_study(i)).collect();
+        if let Ok(json) = serde_json::to_string(&list) {
+            if json != self.saved_studies {
+                write_file(studies_path(), &json);
+                self.saved_studies = json;
+            }
+        }
     }
 
     fn remove_all_studies(&mut self) {
@@ -415,6 +465,8 @@ impl EcChart {
                 self.chart.show(ui)
             })
             .inner;
+        self.focused = resp.has_focus();
+        self.persist_studies();
 
         // Chart trading. Esc drops whatever is pending; a click while armed places the draft; a click while
         // a hotkey order waits for a price returns that price.
