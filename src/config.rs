@@ -3,6 +3,23 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Fonts: a font file for the numbers and data (empty = the built-in Kibernetyk Mono) and one for the rest of
+/// the interface (empty = egui's default), each with its size in points (14 is the built-in size).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontCfg {
+    pub data_path: String,
+    pub data_size: f32,
+    pub ui_path: String,
+    pub ui_size: f32,
+}
+
+impl Default for FontCfg {
+    fn default() -> Self {
+        Self { data_path: String::new(), data_size: 14.0, ui_path: String::new(), ui_size: 14.0 }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -49,6 +66,7 @@ pub struct Config {
     pub sec_contact: String,
     /// Weights of the squeeze score (see `intel::squeeze`).
     pub sqz: crate::intel::SqzWeights,
+    pub font: FontCfg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -99,6 +117,7 @@ impl Default for Config {
             enrich: true,
             sec_contact: String::new(),
             sqz: Default::default(),
+            font: FontCfg::default(),
         }
     }
 }

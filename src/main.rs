@@ -9,6 +9,7 @@ mod chart;
 mod cache;
 mod config;
 mod demo;
+mod dock;
 mod enrich;
 mod intel;
 mod keymap;

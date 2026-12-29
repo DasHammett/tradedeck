@@ -5,7 +5,7 @@ use crate::broker::{self, BrokerEvent, BrokerHandle};
 use crate::config::{Config, DataKind, PRESETS};
 use crate::chart::{chart_card, panel_header, Annot, ChartCtl, ChartView, Draft, Pending, Tool, TradeEnv, TradeUi};
 use crate::demo;
-use crate::layout::{drag_divider, Layout};
+use crate::layout::Layout;
 use crate::market::{Market, Quote, TapeSide, Tf};
 use crate::model::Candle;
 use crate::theme::*;
@@ -67,11 +67,49 @@ struct Account {
     /// Commissions and fees of today's executions, and which executions are already counted.
     commissions: f64,
     seen_execs: std::collections::HashSet<String>,
+    /// Per-order figures for the Orders tab, built from executions: commission by execution, the order each
+    /// execution belongs to, the running average cost per symbol, and the P&L realised by each sell order.
+    exec_comm: std::collections::HashMap<String, f64>,
+    exec_order: std::collections::HashMap<String, i32>,
+    basis: std::collections::HashMap<String, (f64, f64)>,
+    order_pnl: std::collections::HashMap<i32, f64>,
+    order_comm: std::collections::HashMap<i32, f64>,
+}
+
+impl Account {
+    fn refresh_order_comm(&mut self, oid: i32) {
+        let total: f64 = self.exec_order.iter().filter(|(_, o)| **o == oid).filter_map(|(e, _)| self.exec_comm.get(e)).sum();
+        self.order_comm.insert(oid, total);
+    }
+
+    /// Books one execution: buys move the average cost of the symbol, sells realise (price - cost) per share
+    /// on the shares the cost covers. `pos_avg` (TWS's average cost) stands in when the app has seen no buy.
+    #[allow(clippy::too_many_arguments)]
+    fn on_fill(&mut self, order_id: i32, exec_id: String, symbol: &str, sell: bool, shares: f64, price: f64, pos_avg: f64) {
+        if self.exec_order.contains_key(&exec_id) || !(shares > 0.0) || !price.is_finite() {
+            return;
+        }
+        self.exec_order.insert(exec_id, order_id);
+        let e = self.basis.entry(symbol.to_string()).or_insert((0.0, 0.0));
+        if !sell {
+            let q = e.0 + shares;
+            e.1 = if q > 0.0 { (e.0.max(0.0) * e.1 + shares * price) / (e.0.max(0.0) + shares) } else { price };
+            e.0 = q;
+        } else {
+            let cost = if e.0 > 0.0 { e.1 } else { pos_avg };
+            if cost > 0.0 {
+                let covered = if e.0 > 0.0 { shares.min(e.0) } else { shares };
+                *self.order_pnl.entry(order_id).or_insert(0.0) += (price - cost) * covered;
+            }
+            e.0 -= shares;
+        }
+        self.refresh_order_comm(order_id);
+    }
 }
 
 /// The lines to draw for `symbol`: the legs of every bracket still working. The entry line stays (as the
 /// position) while an exit works; a bracket whose entry was cancelled has no lines.
-fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], symbol: &str) -> Vec<crate::chart::LiveLine> {
+fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], symbol: &str, position: Option<(f64, f64)>) -> Vec<crate::chart::LiveLine> {
     use crate::chart::{LegKind, LiveLine};
     let row = |id: i32| orders.iter().find(|o| o.id == id);
     let open = |id: i32| row(id).is_none_or(|o| o.open);
@@ -90,6 +128,13 @@ fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], 
         v.push(mk(b.entry.0, LegKind::Entry, b.entry.1));
         for (k, l) in kids {
             v.push(mk(l.0, k, l.1));
+        }
+    }
+    // A position that no bracket on screen accounts for (a plain order, or one from before a restart or
+    // from TWS itself): a line at its average price. It has no order behind it, so it cannot be dragged.
+    if let Some((qty, avg)) = position.filter(|(q, a)| q.abs() >= 1.0 && *a > 0.0) {
+        if !v.iter().any(|l| l.kind == crate::chart::LegKind::Entry && l.filled) {
+            v.push(LiveLine { id: 0, kind: crate::chart::LegKind::Entry, price: avg, entry: avg, qty: qty.abs(), side: if qty > 0.0 { Side::Buy } else { Side::Sell }, filled: true });
         }
     }
     v
@@ -113,6 +158,8 @@ struct OrderRow {
 pub struct App {
     layout: Layout,
     saved_layout: Layout,
+    docks: crate::dock::Layouts,
+    new_layout_name: String,
     layout_gen: u32, // bumped by "Reset layout" so the panels forget their remembered sizes
     cfg: Config,      // saved settings
     edit: Config,     // settings being edited
@@ -126,6 +173,9 @@ pub struct App {
     log: Vec<String>,
     note: String, // feedback in the settings screen
     keymap_note: String,
+    font_note: String,
+    system_fonts: Option<Vec<(String, String)>>,
+    font_filter: [String; 2],
     // live market data
     market: Market,
     feed_id: u64,
@@ -402,7 +452,7 @@ impl App {
         let mut cancel = esc;
         egui::Area::new(egui::Id::new("key_confirm")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -50.0]).show(ctx, |ui| {
             card_frame().stroke(Stroke::new(1.5, AMBER)).show(ui, |ui| {
-                ui.label(RichText::new("Send this order?").size(12.0).color(MUTED));
+                ui.label(RichText::new("Send this order?").size(ui_sz(12.0)).color(MUTED));
                 ui.label(RichText::new(&text).font(mono(15.0)));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -456,13 +506,15 @@ impl App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install(&cc.egui_ctx);
         let first_run = !Config::load_exists();
         let cfg = Config::load();
+        let font_note = install(&cc.egui_ctx, &cfg.font).unwrap_or_default();
         let layout = Layout::load();
         let mut app = Self {
             saved_layout: layout.clone(),
             layout,
+            docks: crate::dock::Layouts::load(),
+            new_layout_name: String::new(),
             layout_gen: 0,
             symbol_input: cfg.symbol.clone(),
             scanner: Default::default(),
@@ -509,6 +561,9 @@ impl App {
             log: vec![],
             note: String::new(),
             keymap_note: String::new(),
+            font_note,
+            system_fonts: None,
+            font_filter: Default::default(),
             market: Market::default(),
             feed_id: 0,
             charts: vec![
@@ -854,9 +909,19 @@ impl App {
                     }
                 }
                 BrokerEvent::Commission { exec_id, amount } => {
+                    if amount.is_finite() && amount < 1e9 {
+                        self.acct.exec_comm.insert(exec_id.clone(), amount);
+                        if let Some(&oid) = self.acct.exec_order.get(&exec_id) {
+                            self.acct.refresh_order_comm(oid);
+                        }
+                    }
                     if amount.is_finite() && amount < 1e9 && self.acct.seen_execs.insert(exec_id) {
                         self.acct.commissions += amount;
                     }
+                }
+                BrokerEvent::Fill { order_id, exec_id, symbol, sell, shares, price } => {
+                    let pos_avg = self.positions.get(&symbol).map(|p| p.1).unwrap_or(0.0);
+                    self.acct.on_fill(order_id, exec_id, &symbol, sell, shares, price, pos_avg);
                 }
                 BrokerEvent::ExchQuote { .. } | BrokerEvent::Bars { .. } | BrokerEvent::Trade { .. } | BrokerEvent::Quote { .. } | BrokerEvent::Depth { .. } => {}
             }
@@ -900,11 +965,101 @@ impl App {
             || l.top_cols.iter().zip(s.top_cols).any(|(a, b)| (a - b).abs() > 0.1)
             || l.mid_cols.iter().zip(s.mid_cols).any(|(a, b)| (a - b).abs() > 0.1)
             || l.scan_cols.iter().zip(s.scan_cols).any(|(a, b)| (a - b).abs() > 0.5)
+            || l.orders_cols.iter().zip(s.orders_cols).any(|(a, b)| (a - b).abs() > 0.5)
+            || l.burst_cols.iter().zip(s.burst_cols).any(|(a, b)| (a - b).abs() > 0.5)
+            || l.pos_cols.iter().zip(s.pos_cols).any(|(a, b)| (a - b).abs() > 0.5)
+            || l.depth_cols.iter().zip(s.depth_cols).any(|(a, b)| (a - b).abs() > 0.002)
+            || (l.tape_cols[0] - s.tape_cols[0]).abs() > 0.002
             || l.chart_tfs != s.chart_tfs;
         if differs && !ctx.input(|i| i.pointer.any_down()) {
             self.layout.save();
             self.saved_layout = self.layout.clone();
         }
+    }
+
+    fn frame_ctx(&self, live: bool, symbol: String) -> FrameCtx {
+        let note = if !live {
+            "demo".to_string()
+        } else if self.market.has_data() {
+            String::new()
+        } else {
+            "waiting".to_string()
+        };
+        let order_env = {
+            let m = &self.market;
+            let (bid, ask) = m.quote.map(|q| (q.bid, q.ask)).unwrap_or((0.0, 0.0));
+            let (pos, avg) = self.positions.get(&m.symbol).copied().unwrap_or((0.0, 0.0));
+            OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg }
+        };
+        let trade_env = {
+            let o = &self.cfg.orders;
+            let held = self.positions.get(&self.market.symbol).map(|p| p.0).unwrap_or(0.0);
+            let blocked = if !live {
+                Some("Connect to TWS first".to_string())
+            } else if !o.enabled {
+                Some("Order entry is off (Settings > Orders)".to_string())
+            } else if self.cfg.paper_only && !self.cfg.is_paper_port() {
+                Some("Paper-only mode is on but the port is not a paper port".to_string())
+            } else if self.trade.draft.as_ref().is_some_and(|d| d.side == Side::Sell) && !o.allow_short && held < 1.0 {
+                Some("Short selling is off (Settings > Orders): a sell bracket would open a short".to_string())
+            } else {
+                None
+            };
+            TradeEnv { risk: o.risk_dollars, max_shares: o.max_shares, max_dollars: o.max_dollars, blocked }
+        };
+        FrameCtx {
+            live,
+            note,
+            tfs: self.layout.chart_tfs,
+            typing: self.typing.clone(),
+            depth_data: if live { Some(self.depth_view()) } else { None },
+            order_env,
+            trade_env,
+            tape_data: if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None },
+            live_lines: live_lines_for(&self.brackets, &self.orders, &symbol, self.positions.get(&symbol).copied()),
+            symbol,
+        }
+    }
+
+    /// The Layout menu in the banner: switch between saved arrangements, save the current one under a name.
+    fn layout_menu(&mut self, ui: &mut Ui) {
+        let cfg = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new(format!("Layout: {}", self.docks.current)).config(cfg).ui(ui, |ui| {
+            for name in self.docks.names() {
+                if ui.selectable_label(name == self.docks.current, &name).clicked() {
+                    self.docks.select(&name);
+                    self.docks.save_if_changed();
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.docks.show_titles, "Show panel titles").changed() {
+                self.docks.save_if_changed();
+            }
+            ui.separator();
+            ui.label(RichText::new("Save current as").size(ui_sz(11.0)).color(MUTED));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_layout_name).desired_width(120.0).hint_text("name"));
+                if ui.add_enabled(!self.new_layout_name.trim().is_empty(), egui::Button::new("Save")).clicked() {
+                    let n = std::mem::take(&mut self.new_layout_name);
+                    self.docks.save_as(&n);
+                    self.docks.save_if_changed();
+                    ui.close();
+                }
+            });
+            ui.separator();
+            if ui.button("Reset this layout").clicked() {
+                self.docks.reset_current();
+                self.docks.save_if_changed();
+                ui.close();
+            }
+            if ui.add_enabled(self.docks.names().len() > 1, egui::Button::new("Delete this layout")).clicked() {
+                self.docks.delete_current();
+                self.docks.save_if_changed();
+                ui.close();
+            }
+            ui.label(RichText::new("Drag a panel by its title (or the thin strip above it) to move it").size(ui_sz(11.0)).color(MUTED));
+        });
     }
 
     fn log(&mut self, m: &str) {
@@ -939,44 +1094,68 @@ impl eframe::App for App {
                 egui::CentralPanel::default().show_inside(root, |ui| self.settings(ui, ctx));
             }
             Screen::Workspace => {
-                let panel_gen = self.layout_gen;
-                let scan_id = egui::Id::new(("scanner", panel_gen));
-                let mut clicked_symbol: Option<String> = None;
-                let (mut open_filters, mut toggled) = (false, false);
-                egui::Panel::left(scan_id)
-                    .resizable(true)
-                    .show_separator_line(false)
-                    .default_size(self.layout.scanner_w)
-                    .size_range(220.0..=1000.0)
-                    .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6)))
-                    .show_inside(root, |ui| card(ui, |ui| {
-                        let counts = self.scanner.counts();
-                        let burst_click = bursts_panel(ui, &self.bursts, &self.cfg.burst, self.scan_watched.len(), self.conn == Conn::On);
-                        ui.add_space(10.0);
-                        let o = scanner(ui, &self.scan_view, &self.scan_info, ScanCtx { connected: self.conn == Conn::On, received: self.scanner.received, current: &self.market.symbol, counts, on: &mut self.scan_on, cols: &mut self.layout.scan_cols });
-                        clicked_symbol = o.clicked.or(burst_click);
-                        open_filters = o.filters;
-                        toggled = o.toggled;
-                    }));
-                let bh = self.layout.bottom_h.clamp(70.0, 600.0);
-                egui::Panel::bottom("tabs")
-                    .exact_size(bh)
-                    .show_separator_line(false)
-                    .frame(card_frame().outer_margin(Margin { left: 0, right: 6, top: 0, bottom: 6 }))
-                    .show_inside(root, |ui| self.bottom_tabs(ui));
-                // Drag handle sitting on the top edge of the Orders / Positions panel.
-                egui::Panel::bottom("tabs_grip")
-                    .exact_size(8.0)
-                    .show_separator_line(false)
-                    .frame(egui::Frame::new().fill(BG).outer_margin(Margin { left: 0, right: 6, top: 0, bottom: 0 }))
-                    .show_inside(root, |ui| {
-                        let rect = ui.max_rect();
-                        let resp = ui.interact(rect, egui::Id::new("tabs_grip_drag"), egui::Sense::drag());
-                        if resp.dragged() {
-                            self.layout.bottom_h = (bh - resp.drag_delta().y).clamp(70.0, 600.0);
-                        }
-                        grip(ui, rect, &resp, false);
-                    });
+                let live = self.conn == Conn::On;
+                let symbol = if live { self.market.symbol.clone() } else { "ABCD".to_string() };
+                // A chart starts from its default view again when its symbol or timeframe changes.
+                for slot in 0..4 {
+                    let key = (symbol.clone(), self.layout.chart_tfs[slot]);
+                    if self.view_keys[slot] != key {
+                        self.view_keys[slot] = key;
+                        self.views[slot] = ChartView::default();
+                    }
+                }
+                let fc = self.frame_ctx(live, symbol);
+                let mut ds = self.docks.take();
+                self.docks.apply_title_mode(&mut ds);
+                let mut viewer = Viewer { app: &mut *self, fc: &fc, o: FrameOut::default() };
+                let mut style = egui_dock::Style::from_egui(root.style());
+                style.dock_area_padding = Some(Margin::same(3));
+                style.main_surface_border_stroke = Stroke::NONE;
+                style.separator.width = 4.0;
+                style.separator.extra_interact_width = 4.0;
+                style.separator.color_idle = BG;
+                style.separator.color_hovered = BORDER;
+                style.separator.color_dragged = BLUE;
+                style.tab_bar.bg_fill = BG;
+                style.tab_bar.height = 24.0;
+                style.tab_bar.hline_color = BG;
+                style.tab_bar.corner_radius = CornerRadius::ZERO;
+                style.tab.tab_body.bg_fill = BG;
+                style.tab.tab_body.stroke = Stroke::NONE;
+                style.tab.tab_body.inner_margin = Margin::ZERO;
+                style.tab.tab_body.corner_radius = CornerRadius::ZERO;
+                style.tab.tab_body.hidden_tab_bar_drag_height = Some(6.0);
+                // Titles are switched in the Layout menu, not per panel: no corner triangle.
+                style.buttons.show_tab_bar_size = 0.0;
+                style.buttons.show_tab_bar_hover_expand = 0.0;
+                for (st, active) in [(&mut style.tab.active, true), (&mut style.tab.focused, true), (&mut style.tab.inactive, false), (&mut style.tab.hovered, false)] {
+                    st.bg_fill = if active { CARD } else { BG };
+                    st.text_color = if active { TEXT } else { MUTED };
+                    st.outline_color = if active { BORDER } else { BG };
+                    st.corner_radius = CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
+                }
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show_inside(root, |ui| {
+                    egui_dock::DockArea::new(&mut ds)
+                        .id(egui::Id::new("workspace_dock"))
+                        .style(style)
+                        .show_close_buttons(false)
+                        .show_add_buttons(false)
+                        .show_leaf_close_all_buttons(false)
+                        .show_leaf_collapse_buttons(false)
+                        .draggable_tabs(true)
+                        .hidable_tab_bars(true)
+                        .tab_context_menus(false)
+                        .show_inside(ui, &mut viewer);
+                });
+                let o = std::mem::take(&mut viewer.o);
+                self.docks.put(ds);
+                if !ctx.input(|i| i.pointer.any_down()) {
+                    self.docks.save_if_changed();
+                }
+                let FrameOut { picked, hover, annots_changed, mut order_act, save_orders_cfg, bracket_confirm, price_click, cancel_orders, modify_req, clicked_symbol, open_filters, toggled } = o;
+                if cancel_orders && order_act.is_none() && live {
+                    order_act = Some(OrderAction::Cancel);
+                }
                 if toggled {
                     self.refresh_scan();
                 }
@@ -986,132 +1165,6 @@ impl eframe::App for App {
                 if let Some(sym) = clicked_symbol {
                     self.select_symbol(sym);
                 }
-                if let Some(st) = egui::containers::panel::PanelState::load(ctx, root.scope_id().with(scan_id)) {
-                    self.layout.scanner_w = st.size().x;
-                }
-                let (picked, hover, annots_changed, mut order_act, save_orders_cfg, bracket_confirm, price_click, modify_req) = egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(6))).show_inside(root, |ui| {
-                    let h = ui.available_height();
-                    let gap = 12.0;
-                    let top_h = (h * self.layout.top_frac).clamp(100.0, (h - gap - 160.0).max(100.0)).round();
-                    let mid_h = (h - top_h - gap).max(100.0);
-                    let live = self.conn == Conn::On;
-                    let note = if !live {
-                        "demo".to_string()
-                    } else if self.market.has_data() {
-                        String::new()
-                    } else {
-                        "waiting".to_string()
-                    };
-                    let symbol = if live { self.market.symbol.clone() } else { "ABCD".to_string() };
-                    let tfs = self.layout.chart_tfs;
-                    // A chart starts from its default view again when its symbol or timeframe changes.
-                    for slot in 0..4 {
-                        let key = (symbol.clone(), tfs[slot]);
-                        if self.view_keys[slot] != key {
-                            self.view_keys[slot] = key;
-                            self.views[slot] = ChartView::default();
-                        }
-                    }
-                    let market = &self.market;
-                    let demo_charts = &self.charts;
-                    let charts: Vec<&[Candle]> = (0..4).map(|slot| if live { market.candles(tfs[slot]) } else { &demo_charts[slot].1[..] }).collect();
-                    let typing = self.typing.clone();
-                    let mut picked: [Option<Tf>; 4] = [None; 4];
-                    let mut hover = false;
-                    let mut annots_changed = false;
-                    let depth_data = if live { Some(self.depth_view()) } else { None };
-                    let order_env = {
-                        let m = &self.market;
-                        let (bid, ask) = m.quote.map(|q| (q.bid, q.ask)).unwrap_or((0.0, 0.0));
-                        let (pos, avg) = self.positions.get(&m.symbol).copied().unwrap_or((0.0, 0.0));
-                        OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg }
-                    };
-                    let mut bracket_confirm: Option<(Draft, f64)> = None;
-                    let mut price_click: Option<f64> = None;
-                    let mut cancel_orders = false;
-                    let mut modify_req: Option<(i32, f64)> = None;
-                    let trade_env = {
-                        let o = &self.cfg.orders;
-                        let held = self.positions.get(&self.market.symbol).map(|p| p.0).unwrap_or(0.0);
-                        let blocked = if !live {
-                            Some("Connect to TWS first".to_string())
-                        } else if !o.enabled {
-                            Some("Order entry is off (Settings > Orders)".to_string())
-                        } else if self.cfg.paper_only && !self.cfg.is_paper_port() {
-                            Some("Paper-only mode is on but the port is not a paper port".to_string())
-                        } else if self.trade.draft.as_ref().is_some_and(|d| d.side == Side::Sell) && !o.allow_short && held < 1.0 {
-                            Some("Short selling is off (Settings > Orders): a sell bracket would open a short".to_string())
-                        } else {
-                            None
-                        };
-                        TradeEnv { risk: o.risk_dollars, max_shares: o.max_shares, max_dollars: o.max_dollars, blocked }
-                    };
-                    let mut order_act: Option<OrderAction> = None;
-                    let mut save_orders_cfg = false;
-                    let tape_data: Option<Vec<(f64, f64, TapeSide)>> =
-                        if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None };
-                    let live_lines = live_lines_for(&self.brackets, &self.orders, &symbol);
-                    let mut ctl_annots = self.annots.entry(symbol.clone()).or_default();
-                    // Row 1: 1m 48% | 5m 26% | 1D 26%
-                    row(ui, "top", top_h, &mut self.layout.top_cols, |ui, i| {
-                        if i == 0 {
-                            let o = self.ec1.show(ui, &symbol, tfs[0], charts[0], &mut self.trade, &trade_env, &live_lines);
-                            picked[0] = o.picked;
-                            hover |= o.hover;
-                            if o.confirm.is_some() {
-                                bracket_confirm = o.confirm;
-                            }
-                            price_click = price_click.or(o.price_click);
-                            cancel_orders |= o.cancel_orders;
-                            modify_req = modify_req.or(o.modify);
-                            return;
-                        }
-                        let mut ctl = ChartCtl { live: &live_lines, trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
-                        let o = chart_card(ui, i, tfs[i], &symbol, charts[i], &note, &typing, &mut ctl);
-                        picked[i] = o.picked;
-                        hover |= o.hovered;
-                        annots_changed |= o.annots_changed;
-                        if o.confirm.is_some() {
-                            bracket_confirm = o.confirm;
-                        }
-                        price_click = price_click.or(o.price_click);
-                        modify_req = modify_req.or(o.modify);
-                    });
-                    // Drag the strip between the two rows to change their heights.
-                    let (strip, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), gap), Sense::drag());
-                    grip(ui, strip, &resp, false);
-                    if resp.dragged() && h > 0.0 {
-                        self.layout.top_frac = ((top_h + resp.drag_delta().y) / h).clamp(0.1, 0.9);
-                    }
-                    // Row 2: 10s 48% | depth 38% | T&S 14%
-                    row(ui, "mid", mid_h, &mut self.layout.mid_cols, |ui, i| match i {
-                        0 => {
-                            let mut ctl = ChartCtl { live: &live_lines, trade: &mut self.trade, env: &trade_env, views: &mut self.views, annots: &mut ctl_annots, tool: &mut self.tool, pending: &mut self.pending };
-                            let o = chart_card(ui, 3, tfs[3], &symbol, charts[3], &note, &typing, &mut ctl);
-                            picked[3] = o.picked;
-                            hover |= o.hovered;
-                            annots_changed |= o.annots_changed;
-                            if o.confirm.is_some() {
-                                bracket_confirm = o.confirm;
-                            }
-                            price_click = price_click.or(o.price_click);
-                            modify_req = modify_req.or(o.modify);
-                        }
-                        1 => {
-                            egui::Panel::bottom("order_panel").resizable(false).show_separator_line(false).frame(egui::Frame::NONE).show_inside(ui, |ui| {
-                                if let Some(a) = order_entry(ui, &mut self.ord, &mut self.cfg.orders, &order_env, &mut save_orders_cfg) {
-                                    order_act = Some(a);
-                                }
-                            });
-                            depth(ui, depth_data.as_ref());
-                        }
-                        _ => tape(ui, tape_data.as_deref(), &self.tape, &symbol),
-                    });
-                    if cancel_orders && order_act.is_none() && live {
-                        order_act = Some(OrderAction::Cancel);
-                    }
-                    (picked, hover, annots_changed, order_act, save_orders_cfg, bracket_confirm, price_click, modify_req)
-                }).inner;
                 self.chart_hover = hover;
                 if let Some(a) = order_act {
                     self.order_action(a);
@@ -1154,6 +1207,124 @@ impl eframe::App for App {
     }
 }
 
+/// Everything the panels need for one frame, computed once before the dock is drawn.
+struct FrameCtx {
+    live: bool,
+    note: String,
+    symbol: String,
+    tfs: [Tf; 4],
+    typing: String,
+    depth_data: Option<DepthView>,
+    order_env: OrderEnv,
+    trade_env: TradeEnv,
+    tape_data: Option<Vec<(f64, f64, TapeSide)>>,
+    live_lines: Vec<crate::chart::LiveLine>,
+}
+
+/// What the panels report back during a frame.
+#[derive(Default)]
+struct FrameOut {
+    picked: [Option<Tf>; 4],
+    hover: bool,
+    annots_changed: bool,
+    order_act: Option<OrderAction>,
+    save_orders_cfg: bool,
+    bracket_confirm: Option<(Draft, f64)>,
+    price_click: Option<f64>,
+    cancel_orders: bool,
+    modify_req: Option<(i32, f64)>,
+    clicked_symbol: Option<String>,
+    open_filters: bool,
+    toggled: bool,
+}
+
+/// Draws the panels of the dock. It borrows the whole app so each panel can reach what it needs.
+struct Viewer<'a> {
+    app: &'a mut App,
+    fc: &'a FrameCtx,
+    o: FrameOut,
+}
+
+impl egui_dock::TabViewer for Viewer<'_> {
+    type Tab = crate::dock::Tab;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::new(("dock-tab", *tab))
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn is_closeable(&self, _tab: &Self::Tab) -> bool {
+        false
+    }
+
+    // Panels dock into the window; they do not float free of it.
+    fn allowed_in_windows(&self, _tab: &mut Self::Tab) -> bool {
+        false
+    }
+
+    fn scroll_bars(&self, _tab: &Self::Tab) -> [bool; 2] {
+        [false, false]
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
+        use crate::dock::Tab;
+        let fc = self.fc;
+        let app = &mut *self.app;
+        let o = &mut self.o;
+        match *tab {
+            Tab::Scanner => card(ui, |ui| {
+                let counts = app.scanner.counts();
+                let burst_click = bursts_panel(ui, &app.bursts, &app.cfg.burst, app.scan_watched.len(), fc.live, &mut app.layout.burst_cols);
+                ui.add_space(10.0);
+                let s = scanner(ui, &app.scan_view, &app.scan_info, ScanCtx { connected: fc.live, received: app.scanner.received, current: &app.market.symbol, counts, on: &mut app.scan_on, cols: &mut app.layout.scan_cols });
+                o.clicked_symbol = s.clicked.or(burst_click);
+                o.open_filters |= s.filters;
+                o.toggled |= s.toggled;
+            }),
+            Tab::Chart(slot) => {
+                let slot = slot as usize;
+                let candles: &[Candle] = if fc.live { app.market.candles(fc.tfs[slot]) } else { &app.charts[slot].1[..] };
+                card(ui, |ui| {
+                    if slot == 0 {
+                        let e = app.ec1.show(ui, &fc.symbol, fc.tfs[0], candles, &mut app.trade, &fc.trade_env, &fc.live_lines);
+                        o.picked[0] = e.picked;
+                        o.hover |= e.hover;
+                        if e.confirm.is_some() {
+                            o.bracket_confirm = e.confirm;
+                        }
+                        o.price_click = o.price_click.or(e.price_click);
+                        o.cancel_orders |= e.cancel_orders;
+                        o.modify_req = o.modify_req.or(e.modify);
+                        return;
+                    }
+                    let mut annots = app.annots.entry(fc.symbol.clone()).or_default();
+                    let mut ctl = ChartCtl { live: &fc.live_lines, trade: &mut app.trade, env: &fc.trade_env, views: &mut app.views, annots: &mut annots, tool: &mut app.tool, pending: &mut app.pending };
+                    let c = chart_card(ui, slot, fc.tfs[slot], &fc.symbol, candles, &fc.note, &fc.typing, &mut ctl);
+                    o.picked[slot] = c.picked;
+                    o.hover |= c.hovered;
+                    o.annots_changed |= c.annots_changed;
+                    if c.confirm.is_some() {
+                        o.bracket_confirm = c.confirm;
+                    }
+                    o.price_click = o.price_click.or(c.price_click);
+                    o.modify_req = o.modify_req.or(c.modify);
+                });
+            }
+            Tab::Depth => card(ui, |ui| depth(ui, fc.depth_data.as_ref(), &mut app.layout.depth_cols)),
+            Tab::Order => card(ui, |ui| {
+                if let Some(a) = order_entry(ui, &mut app.ord, &mut app.cfg.orders, &fc.order_env, &mut o.save_orders_cfg) {
+                    o.order_act = Some(a);
+                }
+            }),
+            Tab::Tape => card(ui, |ui| tape(ui, fc.tape_data.as_deref(), &app.tape, &fc.symbol)),
+            Tab::Orders => card(ui, |ui| app.bottom_tabs(ui)),
+        }
+    }
+}
+
 /// Ctrl, Shift, Alt and Super are reported as keys of their own; a hotkey is the key pressed with them.
 fn is_modifier_key(k: egui::Key) -> bool {
     use egui::Key::*;
@@ -1161,15 +1332,15 @@ fn is_modifier_key(k: egui::Key) -> bool {
 }
 
 fn page_title(ui: &mut Ui, title: &str, text: &str) {
-    ui.label(RichText::new(title).size(24.0).strong());
+    ui.label(RichText::new(title).size(ui_sz(24.0)).strong());
     ui.add_space(2.0);
-    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(MUTED)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(ui_sz(13.0)).color(MUTED)).wrap());
     ui.add_space(14.0);
 }
 
 /// A titled group of rows.
 fn section(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    ui.label(RichText::new(title.to_uppercase()).size(11.0).color(MUTED).strong());
+    ui.label(RichText::new(title.to_uppercase()).size(ui_sz(11.0)).color(MUTED).strong());
     ui.add_space(4.0);
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1183,14 +1354,14 @@ fn srow(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(Vec2::new(230.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(230.0);
-            ui.label(RichText::new(label).size(14.0));
+            ui.label(RichText::new(label).size(ui_sz(14.0)));
         });
         add(ui);
     });
     if !hint.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(230.0 + ui.spacing().item_spacing.x);
-            ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(hint).size(ui_sz(12.0)).color(MUTED)).wrap());
         });
     }
     ui.add_space(6.0);
@@ -1214,53 +1385,6 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Draws a thin grab handle in `rect` and sets the resize cursor while hovered.
-fn grip(ui: &Ui, rect: Rect, resp: &egui::Response, vertical_bar: bool) {
-    let active = resp.hovered() || resp.dragged();
-    if active {
-        ui.ctx().set_cursor_icon(if vertical_bar { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
-    }
-    // No visible handle: the cursor changes on hover, and a thin line shows only while dragging.
-    if resp.dragged() {
-        let c = rect.center();
-        let r = if vertical_bar { Rect::from_center_size(c, Vec2::new(2.0, rect.height())) } else { Rect::from_center_size(c, Vec2::new(rect.width(), 2.0)) };
-        ui.painter().rect_filled(r, CornerRadius::same(1), BLUE.gamma_multiply(0.6));
-    }
-}
-
-/// Lay out `fractions` (relative widths) as resizable columns of the given height.
-/// The 12-point gaps between columns are drag handles.
-fn row(ui: &mut Ui, id: &str, height: f32, fractions: &mut [f32; 3], mut add: impl FnMut(&mut Ui, usize)) {
-    let gap = 12.0;
-    let n = fractions.len();
-    let total_w = (ui.available_width() - gap * (n as f32 - 1.0)).max(1.0);
-    let sum: f32 = fractions.iter().sum();
-    let origin = ui.cursor().min;
-    let min_frac = 140.0 / total_w * sum; // no column narrower than ~140 points
-    let mut x = origin.x;
-    let mut delta: Option<(usize, f32)> = None;
-    for i in 0..n {
-        let w = (total_w * fractions[i] / sum).floor();
-        let rect = Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(w, height));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-        card(&mut child, |ui| add(ui, i));
-        x += w;
-        if i + 1 < n {
-            let handle = Rect::from_min_size(Pos2::new(x, origin.y), Vec2::new(gap, height));
-            let resp = ui.interact(handle, egui::Id::new(("split", id, i)), Sense::drag());
-            grip(ui, handle, &resp, true);
-            if resp.dragged() {
-                delta = Some((i, resp.drag_delta().x / total_w * sum));
-            }
-            x += gap;
-        }
-    }
-    if let Some((i, d)) = delta {
-        drag_divider(fractions, i, d, min_frac);
-    }
-    ui.allocate_space(Vec2::new(ui.available_width(), height));
-}
-
 fn money(v: Option<f64>) -> (String, Color32) {
     match v {
         None => ("-".into(), MUTED),
@@ -1274,7 +1398,7 @@ fn money(v: Option<f64>) -> (String, Color32) {
 fn kv(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(RichText::new(label).size(11.0).color(MUTED));
+        ui.label(RichText::new(label).size(ui_sz(11.0)).color(MUTED));
         ui.label(RichText::new(value).font(mono(15.0)).color(color));
     });
 }
@@ -1283,7 +1407,7 @@ impl App {
     fn banner(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 26.0;
-            ui.label(RichText::new("Tradedeck").strong().size(15.0));
+            ui.label(RichText::new("Tradedeck").strong().size(ui_sz(15.0)));
             let (dot, text) = match &self.conn {
                 Conn::Off => (MUTED, "Not connected".to_string()),
                 Conn::Connecting => (AMBER, "Connecting...".to_string()),
@@ -1292,14 +1416,14 @@ impl App {
             };
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
-            let status = ui.label(RichText::new(text).size(12.0).color(MUTED));
+            let status = ui.label(RichText::new(text).size(ui_sz(12.0)).color(MUTED));
             if let Conn::Failed(m) = &self.conn {
                 status.on_hover_text(m.as_str());
             }
             if self.cfg.is_paper_port() {
-                ui.label(RichText::new(" PAPER ").size(11.0).strong().color(BG).background_color(BLUE));
+                ui.label(RichText::new(" PAPER ").size(ui_sz(11.0)).strong().color(BG).background_color(BLUE));
             } else {
-                ui.label(RichText::new(" LIVE PORT ").size(11.0).strong().color(BG).background_color(RED));
+                ui.label(RichText::new(" LIVE PORT ").size(ui_sz(11.0)).strong().color(BG).background_color(RED));
             }
             if !self.acct.id.is_empty() {
                 kv(ui, "ACCOUNT", &self.acct.id, TEXT);
@@ -1322,6 +1446,9 @@ impl App {
                 if ui.button("Settings").clicked() {
                     self.edit = self.cfg.clone();
                     self.screen = if self.screen == Screen::Settings { Screen::Workspace } else { Screen::Settings };
+                }
+                if self.screen == Screen::Workspace {
+                    self.layout_menu(ui);
                 }
                 match self.conn {
                     Conn::On | Conn::Connecting => {
@@ -1375,18 +1502,18 @@ impl App {
                 } else if self.edit != self.cfg {
                     ui.label(RichText::new("Unsaved changes").color(AMBER));
                 } else if !self.note.is_empty() {
-                    ui.label(RichText::new(&self.note).size(12.0).color(MUTED));
+                    ui.label(RichText::new(&self.note).size(ui_sz(12.0)).color(MUTED));
                 }
             });
         });
 
         // ---- category list
         egui::Panel::left("settings_nav").exact_size(210.0).show_separator_line(true).frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(10, 14))).show_inside(ui, |ui| {
-            ui.label(RichText::new("SETTINGS").size(11.0).color(MUTED).strong());
+            ui.label(RichText::new("SETTINGS").size(ui_sz(11.0)).color(MUTED).strong());
             ui.add_space(8.0);
             for (page, label) in SettingsPage::ALL {
                 let on = self.settings_page == page;
-                let text = RichText::new(label).size(15.0).color(if on { TEXT } else { MUTED });
+                let text = RichText::new(label).size(ui_sz(15.0)).color(if on { TEXT } else { MUTED });
                 let b = egui::Button::new(text).fill(if on { CARD } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { BORDER } else { Color32::TRANSPARENT })).min_size(Vec2::new(ui.available_width(), 34.0));
                 let r = ui.add(b);
                 if page == SettingsPage::Keymaps && !self.edit.keymaps.is_empty() {
@@ -1506,7 +1633,7 @@ impl App {
             });
             srow(ui, "Score weights", "One weight per scan: gainers, 3-min volume, hot by volume, gap, halted.", |ui| {
                 for (k, kind) in crate::scan::KINDS.iter().enumerate() {
-                    ui.label(RichText::new(kind.tag).size(11.0).color(MUTED));
+                    ui.label(RichText::new(kind.tag).size(ui_sz(11.0)).color(MUTED));
                     ui.add(egui::DragValue::new(&mut self.edit.scan_weights[k]).range(0.0..=5.0).speed(0.05));
                 }
             });
@@ -1605,7 +1732,7 @@ impl App {
             for (k, d) in [("F1-F5, Ctrl+B, Ctrl+Shift+S", "Order hotkeys: see the Keymaps page"), ("Ctrl+H / Ctrl+T / Ctrl+Delete", "Level, trend line, clear drawings (the other three charts)")] {
                 ui.horizontal(|ui| {
                     ui.add_sized([210.0, 18.0], egui::Label::new(RichText::new(k).font(mono(13.0))));
-                    ui.label(RichText::new(d).size(12.0).color(MUTED));
+                    ui.label(RichText::new(d).size(ui_sz(12.0)).color(MUTED));
                 });
             }
         });
@@ -1694,7 +1821,7 @@ impl App {
                             crate::keymap::Action::Order => "sends the order described below",
                             crate::keymap::Action::Draft => "arms a bracket on the 1-minute chart: click a price, drag the lines, confirm (size from the risk in Settings > Orders)",
                             crate::keymap::Action::Cancel => "cancels the open orders of the symbol on screen",
-                        }).size(12.0).color(MUTED));
+                        }).size(ui_sz(12.0)).color(MUTED));
                     });
                     ui.end_row();
                     let order = k.action == crate::keymap::Action::Order;
@@ -1728,13 +1855,13 @@ impl App {
                             Kind::StopLimit => "stop-limit: also works pre-market; limit is the stop slack beyond the trigger",
                             Kind::Trail => "trailing stop: IBKR trails it in regular hours only",
                         };
-                        ui.label(RichText::new(hint).size(12.0).color(MUTED));
+                        ui.label(RichText::new(hint).size(ui_sz(12.0)).color(MUTED));
                     });
                     ui.end_row();
                     ui.label(RichText::new(if k.kind == Kind::Trail { "Trailing amount" } else { "Offset" }).color(MUTED));
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut k.offset).range(0.0..=1000.0).speed(0.5).suffix(" cents"));
-                        ui.label(RichText::new(if k.side == Side::Buy { "above the price" } else { "below the price" }).size(12.0).color(MUTED));
+                        ui.label(RichText::new(if k.side == Side::Buy { "above the price" } else { "below the price" }).size(ui_sz(12.0)).color(MUTED));
                     });
                     ui.end_row();
                     ui.label(RichText::new("Price").color(MUTED));
@@ -1745,7 +1872,7 @@ impl App {
                             }
                         });
                         if k.price == Source::Chart {
-                            ui.label(RichText::new("press the key, then click a price on a chart").size(12.0).color(MUTED));
+                            ui.label(RichText::new("press the key, then click a price on a chart").size(ui_sz(12.0)).color(MUTED));
                         }
                     });
                     ui.end_row();
@@ -1758,7 +1885,7 @@ impl App {
                         });
                         match k.size {
                             crate::keymap::SizeKind::Panel => {
-                                ui.label(RichText::new("the shares or $ amount set in the order panel").size(12.0).color(MUTED));
+                                ui.label(RichText::new("the shares or $ amount set in the order panel").size(ui_sz(12.0)).color(MUTED));
                             }
                             crate::keymap::SizeKind::Shares => {
                                 ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=1e6).speed(10.0).suffix(" shares"));
@@ -1768,7 +1895,7 @@ impl App {
                             }
                             crate::keymap::SizeKind::Percent => {
                                 ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=100.0).speed(1.0).suffix(" %"));
-                                ui.label(RichText::new("of the open position").size(12.0).color(MUTED));
+                                ui.label(RichText::new("of the open position").size(ui_sz(12.0)).color(MUTED));
                             }
                         }
                     });
@@ -1788,13 +1915,13 @@ impl App {
                         ui.label(RichText::new("  Take profit").color(MUTED));
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(&mut k.bracket.take_profit).range(0.0..=10000.0).speed(0.5).suffix(" cents"));
-                            ui.label(RichText::new(format!("{up} the base (0 = none)")).size(12.0).color(MUTED));
+                            ui.label(RichText::new(format!("{up} the base (0 = none)")).size(ui_sz(12.0)).color(MUTED));
                         });
                         ui.end_row();
                         ui.label(RichText::new("  Stop loss").color(MUTED));
                         ui.horizontal(|ui| {
                             ui.add(egui::DragValue::new(&mut k.bracket.stop_loss).range(0.0..=10000.0).speed(0.5).suffix(" cents"));
-                            ui.label(RichText::new(format!("{down} the base (0 = none)")).size(12.0).color(MUTED));
+                            ui.label(RichText::new(format!("{down} the base (0 = none)")).size(ui_sz(12.0)).color(MUTED));
                         });
                         ui.end_row();
                     }
@@ -1805,10 +1932,10 @@ impl App {
                     crate::keymap::Action::Draft => format!("{} bracket laid out on the chart", k.side.word()),
                     crate::keymap::Action::Cancel => "Cancel this symbol's open orders".to_string(),
                 };
-                ui.label(RichText::new(summary).size(12.0).color(MUTED));
+                ui.label(RichText::new(summary).size(ui_sz(12.0)).color(MUTED));
                 if let Some(p) = &hk_problem {
                     if k.enabled {
-                        ui.label(RichText::new(p).size(12.0).color(if k.hotkey.is_empty() { AMBER } else { RED }));
+                        ui.label(RichText::new(p).size(ui_sz(12.0)).color(if k.hotkey.is_empty() { AMBER } else { RED }));
                     }
                 }
             });
@@ -1840,10 +1967,10 @@ impl App {
                 self.keymap_note = if n == 0 { "Nothing to restore".into() } else { format!("Restored {n}") };
             }
             if !self.keymap_note.is_empty() {
-                ui.label(RichText::new(&self.keymap_note).size(12.0).color(MUTED));
+                ui.label(RichText::new(&self.keymap_note).size(ui_sz(12.0)).color(MUTED));
             }
             if !self.edit.orders.enabled {
-                ui.label(RichText::new("Order entry is off (Orders page): keymaps do nothing until it is on.").size(12.0).color(AMBER));
+                ui.label(RichText::new("Order entry is off (Orders page): keymaps do nothing until it is on.").size(ui_sz(12.0)).color(AMBER));
             }
         });
         if self.recording.is_some() && !self.note.is_empty() {
@@ -1851,13 +1978,66 @@ impl App {
         }
     }
 
+    /// Settings > Interface > Fonts: the data font (numbers, tables) and the interface font, each with a size.
+    fn fonts_section(&mut self, ui: &mut Ui) {
+        if self.system_fonts.is_none() {
+            self.system_fonts = Some(crate::theme::system_fonts());
+        }
+        let ctx = ui.ctx().clone();
+        let mut f = self.cfg.font.clone();
+        let fonts = self.system_fonts.clone().unwrap_or_default();
+        section(ui, "Fonts", |ui| {
+            for (n, (label, hint)) in [("Data font", "Numbers, prices, tables, depth and tape."), ("Interface font", "Labels, buttons, menus and headers.")].into_iter().enumerate() {
+                let (path, size, default_name) = if n == 0 { (&mut f.data_path, &mut f.data_size, "Built-in (Kibernetyk Mono)") } else { (&mut f.ui_path, &mut f.ui_size, "Built-in (egui default)") };
+                srow(ui, label, hint, |ui| {
+                    let shown = if path.is_empty() { default_name.to_string() } else { fonts.iter().find(|(_, p)| p == path).map(|(n, _)| n.clone()).unwrap_or_else(|| path.clone()) };
+                    egui::ComboBox::from_id_salt(("fontpick", n)).selected_text(shown).width(280.0).show_ui(ui, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.font_filter[n]).hint_text("search installed fonts").desired_width(260.0));
+                        let q = self.font_filter[n].to_lowercase();
+                        if ui.selectable_label(path.is_empty(), default_name).clicked() {
+                            path.clear();
+                        }
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for (name, p) in fonts.iter().filter(|(name, _)| q.is_empty() || name.to_lowercase().contains(&q)).take(400) {
+                                if ui.selectable_label(path == p, name).on_hover_text(p).clicked() {
+                                    *path = p.clone();
+                                }
+                            }
+                        });
+                    });
+                    ui.add(egui::DragValue::new(size).range(8.0..=40.0).speed(0.2).suffix(" pt"));
+                });
+                srow(ui, "", "Or the path of any .ttf / .otf file:", |ui| {
+                    ui.add(egui::TextEdit::singleline(path).desired_width(380.0).hint_text("/path/to/font.ttf"));
+                });
+            }
+            srow(ui, "Built-in fonts", "Back to Kibernetyk Mono and egui's default font at 14 pt.", |ui| {
+                if ui.button("Reset fonts").clicked() {
+                    f = crate::config::FontCfg::default();
+                }
+            });
+            if !self.font_note.is_empty() {
+                ui.colored_label(RED, &self.font_note);
+            }
+            ui.label(RichText::new("Text is centred automatically: the vertical offset is measured from the font file. Very large sizes may not fit the fixed row heights of some panels.").size(ui_sz(12.0)).color(MUTED));
+        });
+        if f != self.cfg.font {
+            self.font_note = crate::theme::apply_fonts(&ctx, &f).unwrap_or_default();
+            self.cfg.font = f.clone();
+            self.edit.font = f;
+            let _ = self.cfg.save();
+        }
+    }
+
     fn page_interface(&mut self, ui: &mut Ui) {
         page_title(ui, "Interface", "Panel sizes are saved when you drag them.");
+        self.fonts_section(ui);
         section(ui, "Layout", |ui| {
             srow(ui, "Panel sizes", "Puts the scanner, charts and tabs back to their default sizes.", |ui| {
                 if ui.button("Reset panel sizes").clicked() {
                     self.layout = Layout::default();
                     self.layout_gen += 1;
+                    self.docks.reset_current();
                 }
             });
         });
@@ -1870,11 +2050,11 @@ impl App {
             ui.selectable_value(&mut self.tab, BottomTab::Log, "Log");
             if self.tab == BottomTab::Orders {
                 let open = self.orders.iter().filter(|o| o.open).count();
-                ui.label(RichText::new(format!("{open} working, {} total today", self.orders.len())).size(11.0).color(MUTED));
+                ui.label(RichText::new(format!("{open} working, {} total today", self.orders.len())).size(ui_sz(11.0)).color(MUTED));
             } else if self.tab == BottomTab::Positions {
-                ui.label(RichText::new(format!("{} open", self.positions.len())).size(11.0).color(MUTED));
+                ui.label(RichText::new(format!("{} open", self.positions.len())).size(ui_sz(11.0)).color(MUTED));
             } else {
-                ui.label(RichText::new(format!("{} messages", self.log.len())).size(11.0).color(MUTED));
+                ui.label(RichText::new(format!("{} messages", self.log.len())).size(ui_sz(11.0)).color(MUTED));
             }
         });
         ui.separator();
@@ -1892,10 +2072,11 @@ impl App {
                 });
             }
             BottomTab::Orders => {
-                let widths = [92.0, 80.0, 60.0, 120.0, 90.0, 90.0, 120.0, 110.0];
+                let mut widths = self.layout.orders_cols;
                 let mut cancel: Option<String> = None;
+                table_header(ui, "orders", &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "FILLED", "P&L", "COMM", "STATUS"], &mut widths);
+                self.layout.orders_cols = widths;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    grid_row(ui, &widths, &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "FILLED", "STATUS"].map(|c| (c.to_string(), MUTED)), 11.0, None);
                     if self.orders.is_empty() {
                         ui.label(RichText::new("No orders yet. Orders you place from this app, or in TWS, appear here.").font(font.clone()).color(MUTED));
                     }
@@ -1919,6 +2100,15 @@ impl App {
                         } else {
                             "-".into()
                         };
+                        // P&L only for a sell: the gain or loss on the shares it sold, against the average cost.
+                        let pnl = match (o.side.as_str(), self.acct.order_pnl.get(&o.id)) {
+                            ("SELL", Some(v)) => (format!("{}${:.2}", if *v < 0.0 { "-" } else { "+" }, v.abs()), if *v > 0.005 { GREEN } else if *v < -0.005 { RED } else { TEXT }),
+                            _ => ("-".to_string(), MUTED),
+                        };
+                        let comm = match self.acct.order_comm.get(&o.id) {
+                            Some(c) if *c > 0.0 => (format!("${c:.2}"), AMBER),
+                            _ => ("-".to_string(), MUTED),
+                        };
                         let cells = [
                             (crate::timefmt::et_hms(o.time), MUTED),
                             (o.symbol.clone(), TEXT),
@@ -1927,6 +2117,8 @@ impl App {
                             (fmt_size(o.qty), TEXT),
                             (price, TEXT),
                             (filled, TEXT),
+                            pnl,
+                            comm,
                             (o.status.clone(), stat_c),
                         ];
                         let c = grid_row(ui, &widths, &cells, 14.0, if o.open { Some("Cancel") } else { None });
@@ -1942,7 +2134,7 @@ impl App {
                 }
             }
             BottomTab::Positions => {
-                let widths = [90.0, 70.0, 90.0, 90.0, 90.0, 110.0, 80.0, 80.0];
+                let mut widths = self.layout.pos_cols;
                 let mut rows: Vec<(String, f64, f64, f64)> = self
                     .positions
                     .iter()
@@ -1956,8 +2148,9 @@ impl App {
                     .collect();
                 rows.sort_by(|a, b| a.0.cmp(&b.0));
                 let mut sell_all: Option<String> = None;
+                table_header(ui, "positions", &["SYMBOL", "SIDE", "QTY", "AVG", "LAST", "P&L", "P&L %", "STOP/TARGET"], &mut widths);
+                self.layout.pos_cols = widths;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    grid_row(ui, &widths, &["SYMBOL", "SIDE", "QTY", "AVG", "LAST", "P&L", "P&L %", "STOP/TARGET"].map(|c| (c.to_string(), MUTED)), 11.0, None);
                     if rows.is_empty() {
                         ui.label(RichText::new("No open positions.").font(font.clone()).color(MUTED));
                     }
@@ -1994,15 +2187,39 @@ impl App {
 }
 
 /// One fixed-width row of cells; returns true if the row's button was clicked.
+/// Column titles of a table; each column's right edge can be dragged to make it wider or narrower.
+/// The rows below (see `grid_row`) use the same `widths`.
+fn table_header(ui: &mut Ui, id: &str, titles: &[&str], widths: &mut [f32]) {
+    let spacing = 4.0;
+    let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_sz(18.0)), Sense::hover());
+    let mut x = hrect.min.x;
+    for (c, t) in titles.iter().enumerate() {
+        let col = Rect::from_min_size(Pos2::new(x, hrect.min.y), Vec2::new(widths[c], hrect.height()));
+        ui.painter().with_clip_rect(col).text(Pos2::new(x, hrect.center().y), Align2::LEFT_CENTER, *t, FontId::proportional(ui_sz(11.0)), MUTED);
+        let edge = x + widths[c] + spacing / 2.0;
+        let grab = Rect::from_center_size(Pos2::new(edge, hrect.center().y), Vec2::new(10.0, hrect.height()));
+        let r = ui.interact(grab, ui.id().with((id, "col", c)), Sense::drag());
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+            ui.painter().line_segment([Pos2::new(edge, hrect.min.y + 2.0), Pos2::new(edge, hrect.max.y - 2.0)], Stroke::new(1.5, BLUE));
+        }
+        if r.dragged() {
+            widths[c] = (widths[c] + r.drag_delta().x).clamp(24.0, 600.0);
+        }
+        x += widths[c] + spacing;
+    }
+}
+
 fn grid_row(ui: &mut Ui, widths: &[f32], cells: &[(String, Color32)], size: f32, button: Option<&str>) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (i, (t, c)) in cells.iter().enumerate() {
             let w = widths.get(i).copied().unwrap_or(90.0);
-            let rt = if size >= 14.0 { RichText::new(t).font(mono(size)).color(*c) } else { RichText::new(t).size(size).color(*c) };
-            ui.allocate_ui_with_layout(Vec2::new(w, size + 4.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_size(Vec2::new(w, size + 4.0));
+            let rt = if size >= 14.0 { RichText::new(t).font(mono(size)).color(*c) } else { RichText::new(t).size(ui_sz(size)).color(*c) };
+            let rh = if size >= 14.0 { mono(size).size + 4.0 } else { ui_sz(size) + 4.0 };
+            ui.allocate_ui_with_layout(Vec2::new(w, rh), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(Vec2::new(w, rh));
                 ui.set_max_width(w);
                 ui.add(egui::Label::new(rt).truncate());
             });
@@ -2016,8 +2233,8 @@ fn grid_row(ui: &mut Ui, widths: &[f32], cells: &[(String, Color32)], size: f32,
 
 fn title(ui: &mut Ui, text: &str, note: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(text).strong().size(13.0));
-        ui.label(RichText::new(note).size(11.0).color(MUTED));
+        ui.label(RichText::new(text).strong().size(ui_sz(13.0)));
+        ui.label(RichText::new(note).size(ui_sz(11.0)).color(MUTED));
     });
 }
 
@@ -2038,7 +2255,7 @@ fn compact(v: f64) -> String {
 const ENRICH_TOP: usize = 60;
 
 /// The bursts list: newest first, the age counts up, the freshest rows glow.
-fn bursts_panel(ui: &mut Ui, bursts: &[crate::burst::Burst], params: &crate::burst::BurstParams, watching: usize, connected: bool) -> Option<String> {
+fn bursts_panel(ui: &mut Ui, bursts: &[crate::burst::Burst], params: &crate::burst::BurstParams, watching: usize, connected: bool, widths: &mut [f32; 5]) -> Option<String> {
     let now = crate::burst::now_secs();
     let mut clicked = None;
     ui.horizontal(|ui| {
@@ -2051,7 +2268,7 @@ fn bursts_panel(ui: &mut Ui, bursts: &[crate::burst::Burst], params: &crate::bur
     });
     ui.add_space(4.0);
     if !params.enabled {
-        ui.label(RichText::new("Burst detector is off (Settings).").size(12.0).color(MUTED));
+        ui.label(RichText::new("Burst detector is off (Settings).").size(ui_sz(12.0)).color(MUTED));
         return None;
     }
     if bursts.is_empty() {
@@ -2060,14 +2277,15 @@ fn bursts_panel(ui: &mut Ui, bursts: &[crate::burst::Burst], params: &crate::bur
         } else {
             "Connect to TWS to start the detector.".to_string()
         };
-        ui.label(RichText::new(msg).size(12.0).color(MUTED));
+        ui.label(RichText::new(msg).size(ui_sz(12.0)).color(MUTED));
         return None;
     }
-    let widths = [44.0, 70.0, 62.0, 66.0, 56.0];
+    table_header(ui, "bursts", &["AGE", "SYM", "PRICE", "MOVE", "VOL"], widths);
+    let widths = *widths;
     egui::ScrollArea::vertical().id_salt("bursts").max_height(6.0 * 28.0).auto_shrink([false, true]).show(ui, |ui| {
         for b in bursts {
             let age = (now - b.t).max(0.0);
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), dh(28.0)), Sense::click());
             let p = ui.painter_at(rect);
             if age < 12.0 {
                 p.rect_filled(rect, CornerRadius::same(4), AMBER.gamma_multiply(0.30 * (1.0 - (age / 12.0) as f32)));
@@ -2083,10 +2301,10 @@ fn bursts_panel(ui: &mut Ui, bursts: &[crate::burst::Burst], params: &crate::bur
                 (format!("{:+.1}%", b.move_pct), GREEN),
                 (format!("{:.0}×", b.vol_ratio), if b.vol_ratio >= 10.0 { AMBER } else { TEXT }),
             ];
-            let mut x = rect.min.x + 4.0;
+            let mut x = rect.min.x;
             for (i, (t, c)) in cells.iter().enumerate() {
-                p.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, t, mono(15.0), *c);
-                x += widths[i];
+                p.with_clip_rect(Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(widths[i], rect.height()))).text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, t, mono(15.0), *c);
+                x += widths[i] + 4.0;
             }
             p.text(Pos2::new(rect.max.x - 4.0, rect.center().y), Align2::RIGHT_CENTER, format!("${}", compact(b.dollars())), mono(12.0), MUTED);
             let tip = format!(
@@ -2179,7 +2397,7 @@ fn scanner(ui: &mut Ui, rows: &[crate::scan::Merged], infos: &[crate::intel::Row
         } else {
             "Waiting for the first scan results. Outside pre-market and regular hours they can be empty."
         };
-        ui.label(RichText::new(msg).size(12.0).color(MUTED));
+        ui.label(RichText::new(msg).size(ui_sz(12.0)).color(MUTED));
         return out;
     }
     let (font, head) = (mono(15.0), 11.0);
@@ -2207,7 +2425,7 @@ fn scanner(ui: &mut Ui, rows: &[crate::scan::Merged], infos: &[crate::intel::Row
         for (i, m) in rows.iter().enumerate() {
             let info = infos.get(i).cloned().unwrap_or_default();
             let selected = m.symbol == cx.current;
-            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), dh(34.0)), Sense::hover());
             if selected {
                 ui.painter().rect_filled(row_rect, 0.0, BLUE.gamma_multiply(0.10));
             }
@@ -2398,15 +2616,15 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         // header: title, account kind, position
         ui.horizontal(|ui| {
             ui.set_min_height(20.0);
-            ui.label(RichText::new("ORDER").size(11.0).color(MUTED).strong());
+            ui.label(RichText::new("ORDER").size(ui_sz(11.0)).color(MUTED).strong());
             let (t, c) = if env.paper { ("PAPER", GREEN) } else { ("LIVE", RED) };
-            ui.label(RichText::new(format!(" {t} ")).size(11.0).color(c).background_color(c.gamma_multiply(0.22)).strong());
+            ui.label(RichText::new(format!(" {t} ")).size(ui_sz(11.0)).color(c).background_color(c.gamma_multiply(0.22)).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if env.position.abs() >= 0.5 {
                     let c = if env.position > 0.0 { GREEN } else { RED };
                     ui.label(RichText::new(format!("{} {} @ {}", if env.position > 0.0 { "LONG" } else { "SHORT" }, env.position.abs(), fmt_price(env.avg))).font(mono(13.0)).color(c));
                 } else {
-                    ui.label(RichText::new("no position").size(12.0).color(MUTED));
+                    ui.label(RichText::new("no position").size(ui_sz(12.0)).color(MUTED));
                 }
             });
         });
@@ -2415,7 +2633,7 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         ui.horizontal(|ui| {
             ui.set_min_height(30.0); // the text box is the tallest item; keep the others centred on it
             for (m, label) in [(SizeMode::Shares, "Shares"), (SizeMode::Dollars, "$ amount")] {
-                if ui.selectable_label(cfg.mode == m, RichText::new(label).size(13.0)).clicked() && cfg.mode != m {
+                if ui.selectable_label(cfg.mode == m, RichText::new(label).size(ui_sz(13.0))).clicked() && cfg.mode != m {
                     cfg.mode = m;
                     *save = true;
                 }
@@ -2494,13 +2712,13 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
             ui.horizontal(|ui| {
                 let bw = ((ui.available_width() - 12.0) / 3.0).floor();
                 let has_pos = env.position >= 1.0;
-                if ui.add_enabled(live_ok && has_pos, egui::Button::new(RichText::new("Sell half").size(13.0)).min_size(Vec2::new(bw, 26.0))).on_hover_text("Sell half of the position at the bid. F3").clicked() {
+                if ui.add_enabled(live_ok && has_pos, egui::Button::new(RichText::new("Sell half").size(ui_sz(13.0))).min_size(Vec2::new(bw, 26.0))).on_hover_text("Sell half of the position at the bid. F3").clicked() {
                     st.request = Some(OrderReq::SellHalf);
                 }
-                if ui.add_enabled(live_ok && has_pos, egui::Button::new(RichText::new("Sell all").size(13.0)).min_size(Vec2::new(bw, 26.0))).on_hover_text("Sell the whole position at the bid. F4").clicked() {
+                if ui.add_enabled(live_ok && has_pos, egui::Button::new(RichText::new("Sell all").size(ui_sz(13.0))).min_size(Vec2::new(bw, 26.0))).on_hover_text("Sell the whole position at the bid. F4").clicked() {
                     st.request = Some(OrderReq::SellAll);
                 }
-                if ui.add_enabled(live_ok, egui::Button::new(RichText::new("Cancel orders").size(13.0)).min_size(Vec2::new(bw, 26.0))).on_hover_text("Cancel this symbol's open orders. F5").clicked() {
+                if ui.add_enabled(live_ok, egui::Button::new(RichText::new("Cancel orders").size(ui_sz(13.0))).min_size(Vec2::new(bw, 26.0))).on_hover_text("Cancel this symbol's open orders. F5").clicked() {
                     st.request = Some(OrderReq::Cancel);
                 }
             });
@@ -2514,7 +2732,7 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
                 if ui.checkbox(&mut cfg.confirm, "Confirm").on_hover_text("Ask before sending (always on for a non-paper port).").changed() {
                     *save = true;
                 }
-                ui.label(RichText::new("buffer $").size(12.0).color(MUTED));
+                ui.label(RichText::new("buffer $").size(ui_sz(12.0)).color(MUTED));
                 if ui.add(egui::DragValue::new(&mut cfg.offset).range(0.0..=1.0).speed(0.005).fixed_decimals(3)).on_hover_text("How far past the ask (buy) or bid (sell) the limit is set. Also in Settings.").changed() {
                     *save = true;
                 }
@@ -2536,7 +2754,7 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
             }
         };
         if let Some((t, c)) = note {
-            ui.add(egui::Label::new(RichText::new(t).size(11.5).color(c)).wrap());
+            ui.add(egui::Label::new(RichText::new(t).size(ui_sz(11.5)).color(c)).wrap());
         }
         // button / hotkey requests
         if let Some(r) = st.request.take() {
@@ -2620,7 +2838,7 @@ fn signed_k(v: f64) -> String {
     }
 }
 
-fn depth(ui: &mut Ui, live: Option<&DepthView>) {
+fn depth(ui: &mut Ui, live: Option<&DepthView>, cols: &mut [f32; 3]) {
     let demo_view;
     let d = match live {
         Some(d) => d,
@@ -2642,7 +2860,7 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
             p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, col), StrokeKind::Inside);
             let pill = Rect::from_min_size(Pos2::new(rect.min.x + 10.0, rect.center().y - 10.0), Vec2::new(54.0, 20.0));
             p.rect_filled(pill, CornerRadius::same(10), col);
-            p.text(pill.center(), Align2::CENTER_CENTER, if long { "LONG" } else { "SHORT" }, FontId::proportional(11.0), BG);
+            p.text(pill.center(), Align2::CENTER_CENTER, if long { "LONG" } else { "SHORT" }, FontId::proportional(ui_sz(11.0)), BG);
             p.text(Pos2::new(pill.max.x + 10.0, rect.center().y), Align2::LEFT_CENTER, format!("{qty} @ {}", fmt_price(avg)), mono(14.0), col);
             p.text(Pos2::new(rect.max.x - 70.0, rect.center().y), Align2::RIGHT_CENTER, format!("{}${:.2}", if pnl < 0.0 { "-" } else { "+" }, pnl.abs()), mono(18.0), col);
             p.text(Pos2::new(rect.max.x - 10.0, rect.center().y), Align2::RIGHT_CENTER, format!("{pct:+.2}%"), mono(13.0), col);
@@ -2650,7 +2868,7 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
         None => {
             p.rect_filled(rect, CornerRadius::same(9), BG);
             p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0, BORDER), StrokeKind::Inside);
-            p.text(Pos2::new(rect.min.x + 12.0, rect.center().y), Align2::LEFT_CENTER, "No open position", FontId::proportional(13.0), MUTED);
+            p.text(Pos2::new(rect.min.x + 12.0, rect.center().y), Align2::LEFT_CENTER, "No open position", FontId::proportional(ui_sz(13.0)), MUTED);
         }
     }
     ui.add_space(6.0);
@@ -2658,7 +2876,7 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
     // Imbalance bar and delta chips
     ui.horizontal(|ui| {
         ui.set_min_height(24.0);
-        ui.label(RichText::new("IMBAL").size(11.0).color(MUTED).strong());
+        ui.label(RichText::new("IMBAL").size(ui_sz(11.0)).color(MUTED).strong());
         let bar_w = (ui.available_width() - 90.0).max(40.0);
         let (r, _) = ui.allocate_exact_size(Vec2::new(bar_w, 14.0), Sense::hover());
         let pt = ui.painter_at(r.expand2(Vec2::new(0.0, 3.0)));
@@ -2682,9 +2900,9 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.set_min_height(18.0);
-        ui.label(RichText::new("DELTA").size(11.0).color(MUTED).strong());
+        ui.label(RichText::new("DELTA").size(ui_sz(11.0)).color(MUTED).strong());
         for (label, v) in d.deltas {
-            ui.label(RichText::new(format!("Δ{label}")).size(11.0).color(MUTED));
+            ui.label(RichText::new(format!("Δ{label}")).size(ui_sz(11.0)).color(MUTED));
             ui.label(RichText::new(signed_k(v)).font(mono(12.0)).color(if v >= 0.0 { GREEN } else { RED }));
         }
     });
@@ -2703,36 +2921,44 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
         p.text(rect.center(), Align2::CENTER_CENTER, format!("{} · {pct:.2}%", fmt_price(spread)), mono(12.0), MUTED);
         p.text(Pos2::new(rect.max.x - 12.0, rect.center().y), Align2::RIGHT_CENTER, format!("{} x {}", fmt_price(q.ask), fmt_size(q.ask_size)), mono(14.0), RED);
     } else {
-        p.text(rect.center(), Align2::CENTER_CENTER, "waiting for quote", FontId::proportional(12.0), MUTED);
+        p.text(rect.center(), Align2::CENTER_CENTER, "waiting for quote", FontId::proportional(ui_sz(12.0)), MUTED);
     }
     ui.add_space(8.0);
 
-    // Column headers + rows, two halves
+    // Column headers + rows, two halves. The columns can be dragged at the header; the ask side mirrors the bid side.
     let gap = 10.0;
     let half = ((w - gap) / 2.0).floor();
-    let hdr = |ui: &mut Ui, rect: Rect, cols: [&str; 3], asks: bool| {
-        let pt = ui.painter_at(rect);
-        let f = FontId::proportional(11.0);
-        let (px, ex) = if asks { (rect.min.x + 8.0, rect.max.x - 8.0) } else { (rect.max.x - 8.0, rect.min.x + 8.0) };
-        let (a_pos, a_al) = if asks { (px, Align2::LEFT_CENTER) } else { (ex, Align2::LEFT_CENTER) };
-        let _ = (a_pos, a_al);
-        if asks {
-            pt.text(Pos2::new(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, cols[0], f.clone(), MUTED);
-            pt.text(Pos2::new(rect.center().x + 30.0, rect.center().y), Align2::RIGHT_CENTER, cols[1], f.clone(), MUTED);
-            pt.text(Pos2::new(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER, cols[2], f, MUTED);
-        } else {
-            pt.text(Pos2::new(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, cols[0], f.clone(), MUTED);
-            pt.text(Pos2::new(rect.center().x + 10.0, rect.center().y), Align2::RIGHT_CENTER, cols[1], f.clone(), MUTED);
-            pt.text(Pos2::new(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER, cols[2], f, MUTED);
-        }
-    };
     let x0 = ui.cursor().min.x;
     let y0 = ui.cursor().min.y;
-    let hb = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(half, 16.0));
-    let ha = Rect::from_min_size(Pos2::new(x0 + half + gap, y0), Vec2::new(half, 16.0));
-    hdr(ui, hb, ["EXCH", "SIZE", "PRICE"], false);
-    hdr(ui, ha, ["PRICE", "SIZE", "EXCH"], true);
+    let bid_fr = *cols;
+    let ask_fr = [cols[2], cols[1], cols[0]];
+    for (side, titles, fr, left) in [(0usize, ["EXCH", "SIZE", "PRICE"], bid_fr, x0), (1usize, ["PRICE", "SIZE", "EXCH"], ask_fr, x0 + half + gap)] {
+        let rect = Rect::from_min_size(Pos2::new(left, y0), Vec2::new(half, 16.0));
+        let pt = ui.painter_at(rect);
+        let f = FontId::proportional(ui_sz(11.0));
+        pt.text(Pos2::new(rect.min.x + 8.0, rect.center().y), Align2::LEFT_CENTER, titles[0], f.clone(), MUTED);
+        pt.text(Pos2::new(rect.min.x + (fr[0] + fr[1]) * half - 6.0, rect.center().y), Align2::RIGHT_CENTER, titles[1], f.clone(), MUTED);
+        pt.text(Pos2::new(rect.max.x - 8.0, rect.center().y), Align2::RIGHT_CENTER, titles[2], f, MUTED);
+        for j in 0..2 {
+            let edge = rect.min.x + fr[..=j].iter().sum::<f32>() * half;
+            let grab = Rect::from_center_size(Pos2::new(edge, rect.center().y), Vec2::new(10.0, 16.0));
+            let r = ui.interact(grab, ui.id().with(("depthcol", side, j)), Sense::drag());
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+                pt.line_segment([Pos2::new(edge, rect.min.y + 1.0), Pos2::new(edge, rect.max.y - 1.0)], Stroke::new(1.5, BLUE));
+            }
+            if r.dragged() {
+                let dx = r.drag_delta().x / half;
+                if side == 0 {
+                    crate::layout::drag_divider(cols, j, dx, 0.12);
+                } else {
+                    crate::layout::drag_divider(cols, 1 - j, -dx, 0.12);
+                }
+            }
+        }
+    }
     ui.allocate_space(Vec2::new(w, 18.0));
+    let (bid_fr, ask_fr) = (*cols, [cols[2], cols[1], cols[0]]);
 
     let (bt, at) = (level_tints(&d.bids, 0), level_tints(&d.asks, 3));
     // The order panel is pinned below, so what is left is ours: stretch the rows to fill it, and
@@ -2740,7 +2966,7 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
     let foot_h = if is_demo || d.top_only.is_empty() { 20.0 } else { 36.0 };
     let avail = (ui.available_height() - foot_h).max(60.0);
     let n = d.bids.len().max(d.asks.len()).max(1);
-    let row_h = (avail / n as f32 - 2.0).clamp(20.0, 38.0);
+    let row_h = (avail / n as f32 - 2.0).clamp(dh(20.0), dh(38.0));
     egui::ScrollArea::vertical().id_salt("depth_rows").max_height(avail).auto_shrink([false, true]).show(ui, |ui| {
         let top = ui.cursor().min;
         ui.allocate_exact_size(Vec2::new(w, n as f32 * (row_h + 2.0)), Sense::hover());
@@ -2749,28 +2975,28 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>) {
             let y = top.y + i as f32 * (row_h + 2.0);
             if let Some(r) = d.bids.get(i) {
                 let rr = Rect::from_min_size(Pos2::new(top.x, y), Vec2::new(half, row_h));
-                depth_row(pt, rr, r, bt[i], false, false);
+                depth_row(pt, rr, r, bt[i], false, false, bid_fr);
             }
             if let Some(r) = d.asks.get(i) {
                 let rr = Rect::from_min_size(Pos2::new(top.x + half + gap, y), Vec2::new(half, row_h));
                 let flagged = is_demo && (r.price - 5.71).abs() < 1e-9 && r.exch == "IEX";
-                depth_row(pt, rr, r, at[i], true, flagged);
+                depth_row(pt, rr, r, at[i], true, flagged, ask_fr);
             }
         }
     });
     if is_demo {
-        ui.label(RichText::new("Possible hidden seller · IEX @ 5.71 · 6 refills, 1,280 sh executed (demo)").size(12.0).color(AMBER));
+        ui.label(RichText::new("Possible hidden seller · IEX @ 5.71 · 6 refills, 1,280 sh executed (demo)").size(ui_sz(12.0)).color(AMBER));
     } else {
         let from = if d.exchanges.is_empty() { "none yet".to_string() } else { d.exchanges.join(", ") };
-        ui.label(RichText::new(format!("Depth feeds: {from}")).size(11.0).color(MUTED));
+        ui.label(RichText::new(format!("Depth feeds: {from}")).size(ui_sz(11.0)).color(MUTED));
         if !d.top_only.is_empty() {
-            ui.add(egui::Label::new(RichText::new(format!("Top of book only (no depth permission): {}", d.top_only.join(", "))).size(11.0).color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("Top of book only (no depth permission): {}", d.top_only.join(", "))).size(ui_sz(11.0)).color(MUTED)).wrap());
         }
     }
 }
 
 /// One row: bids are EXCH | SIZE | PRICE, asks are PRICE | SIZE | EXCH, numbers right-aligned.
-fn depth_row(pt: &egui::Painter, rect: Rect, r: &Row, bg: Color32, ask: bool, flagged: bool) {
+fn depth_row(pt: &egui::Painter, rect: Rect, r: &Row, bg: Color32, ask: bool, flagged: bool, fr: [f32; 3]) {
     let synthetic = r.exch == crate::book::NBBO;
     let fill = if synthetic { bg.gamma_multiply(0.55) } else { bg };
     pt.rect_filled(rect, CornerRadius::same(4), fill);
@@ -2785,19 +3011,11 @@ fn depth_row(pt: &egui::Painter, rect: Rect, r: &Row, bg: Color32, ask: bool, fl
     let price = fmt_price(r.price);
     let size = fmt_size(r.size);
     let exch = if r.exch.is_empty() { "-" } else { r.exch.as_str() };
-    if ask {
-        pt.text(Pos2::new(rect.min.x + 8.0, cy), Align2::LEFT_CENTER, price, f.clone(), TEXT);
-        pt.text(Pos2::new(rect.center().x + 30.0, cy), Align2::RIGHT_CENTER, size, f.clone(), TEXT);
-        pt.text(Pos2::new(rect.max.x - 8.0, cy), Align2::RIGHT_CENTER, exch, f, TEXT);
-    } else {
-        pt.text(Pos2::new(rect.min.x + 8.0, cy), Align2::LEFT_CENTER, exch, f.clone(), TEXT);
-        pt.text(Pos2::new(rect.center().x + 10.0, cy), Align2::RIGHT_CENTER, size, f.clone(), TEXT);
-        pt.text(Pos2::new(rect.max.x - 8.0, cy), Align2::RIGHT_CENTER, price, f, TEXT);
-    }
+    let (c0, c1, c2) = if ask { (price, size, exch.to_string()) } else { (exch.to_string(), size, price) };
+    pt.text(Pos2::new(rect.min.x + 8.0, cy), Align2::LEFT_CENTER, c0, f.clone(), TEXT);
+    pt.text(Pos2::new(rect.min.x + (fr[0] + fr[1]) * rect.width() - 6.0, cy), Align2::RIGHT_CENTER, c1, f.clone(), TEXT);
+    pt.text(Pos2::new(rect.max.x - 8.0, cy), Align2::RIGHT_CENTER, c2, f, TEXT);
 }
-
-/// Big print threshold in shares (will become a setting).
-const BIG_PRINT: f64 = 2000.0;
 
 fn tape(ui: &mut Ui, live: Option<&[(f64, f64, TapeSide)]>, demo_tape: &[(f64, u32)], symbol: &str) {
     panel_header(ui, symbol, "T&S", if live.is_some() { "" } else { "demo" });
@@ -2808,24 +3026,49 @@ fn tape(ui: &mut Ui, live: Option<&[(f64, f64, TapeSide)]>, demo_tape: &[(f64, u
             .map(|(p, s)| (*p, *s as f64, if *p >= 5.71 { TapeSide::Buy } else if *p <= 5.69 { TapeSide::Sell } else { TapeSide::Mid }))
             .collect(),
     };
+    let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+    ui.painter().text(Pos2::new(hr.min.x + 4.0, hr.center().y), Align2::LEFT_CENTER, "PRICE", FontId::proportional(ui_sz(11.0)), MUTED);
+    ui.painter().text(Pos2::new(hr.max.x - 4.0, hr.center().y), Align2::RIGHT_CENTER, "SIZE", FontId::proportional(ui_sz(11.0)), MUTED);
+    // Every print is one row of the same size: a bar from the left edge, as long as the print is big
+    // next to the biggest one on screen, green for a buy and red for a sell, with white text over it.
+    let biggest = rows.iter().map(|r| r.1).fold(1.0_f64, f64::max);
     egui::ScrollArea::vertical().show(ui, |ui| {
         for (p, s, side) in rows {
-            let big = s >= BIG_PRINT;
             let col = match side {
                 TapeSide::Buy => GREEN,
                 TapeSide::Sell => RED,
                 TapeSide::Mid => MUTED,
             };
-            let h = if big { 32.0 } else { 24.0 };
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), dh(24.0)), Sense::hover());
             let pt = ui.painter_at(rect);
-            if big {
-                pt.rect_filled(rect, CornerRadius::same(3), col.gamma_multiply(0.3));
-                pt.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, col), StrokeKind::Inside);
-            }
-            let (fs, tc) = if big { (17.0, Color32::WHITE) } else { (13.0, col) };
-            pt.text(Pos2::new(rect.min.x + 4.0, rect.center().y), Align2::LEFT_CENTER, fmt_price(p), mono(fs), tc);
-            pt.text(Pos2::new(rect.max.x - 4.0, rect.center().y), Align2::RIGHT_CENTER, fmt_size(s), mono(fs), tc);
+            let len = ((s / biggest) as f32 * rect.width()).clamp(2.0, rect.width());
+            pt.rect_filled(Rect::from_min_size(rect.min + Vec2::new(0.0, 1.0), Vec2::new(len, rect.height() - 2.0)), CornerRadius::same(2), col.gamma_multiply(0.85));
+            let f = mono(13.0);
+            pt.text(Pos2::new(rect.min.x + 4.0, rect.center().y), Align2::LEFT_CENTER, fmt_price(p), f.clone(), Color32::WHITE);
+            pt.text(Pos2::new(rect.max.x - 4.0, rect.center().y), Align2::RIGHT_CENTER, fmt_size(s), f, Color32::WHITE);
         }
     });
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::Account;
+
+    #[test]
+    fn sell_pnl_commission_and_dedupe() {
+        let mut a = Account::default();
+        a.on_fill(1, "e1".into(), "ABCD", false, 100.0, 5.00, 0.0);
+        a.on_fill(2, "e2".into(), "ABCD", false, 100.0, 5.20, 0.0); // average 5.10
+        a.on_fill(3, "e3".into(), "ABCD", true, 150.0, 5.40, 0.0);
+        assert!((a.order_pnl[&3] - 150.0 * 0.30).abs() < 1e-9);
+        assert!(!a.order_pnl.contains_key(&1), "buys carry no P&L");
+        a.on_fill(3, "e3".into(), "ABCD", true, 150.0, 5.40, 0.0); // same execution again: ignored
+        assert!((a.order_pnl[&3] - 45.0).abs() < 1e-9);
+        a.exec_comm.insert("e3".into(), 0.75);
+        a.refresh_order_comm(3);
+        assert_eq!(a.order_comm[&3], 0.75);
+        // a sell with no buy seen uses TWS's average cost
+        a.on_fill(4, "e4".into(), "WXYZ", true, 10.0, 2.0, 1.5);
+        assert!((a.order_pnl[&4] - 5.0).abs() < 1e-9);
+    }
 }

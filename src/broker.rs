@@ -54,6 +54,8 @@ pub enum BrokerEvent {
     BracketSent(BracketLegs),
     /// Commission and fees of one execution (the id lets the app count each only once).
     Commission { exec_id: String, amount: f64 },
+    /// One execution (a fill, or part of one) of an order: what the Orders tab needs for its P&L and commission columns.
+    Fill { order_id: i32, exec_id: String, symbol: String, sell: bool, shares: f64, price: f64 },
 }
 
 pub enum Command {
@@ -882,12 +884,20 @@ fn order_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, book: &OrderBo
                     if let Ok(mut m) = book.lock() {
                         m.entry(d.order.order_id).or_insert((d.contract.symbol.to_string(), true));
                     }
+                    // Keep TWS's own copy of a bracket leg (its OCA group and type as TWS holds them): a change
+                    // must be sent back with the group unchanged, or TWS refuses it ("OCA group revision is not allowed").
+                    if let Ok(mut m) = legs().lock() {
+                        if let Some(e) = m.get_mut(&d.order.order_id) {
+                            e.1 = d.order.clone();
+                        }
+                    }
                     let side = format!("{:?}", d.order.action).to_uppercase();
                     let side = if side.starts_with("BUY") { "BUY".to_string() } else { "SELL".to_string() };
                     let kind = d.order.order_type.as_ref().map(|t| format!("{t:?}")).unwrap_or_default();
                     let kind = if kind.to_uppercase().starts_with("LIMIT") { "LMT".to_string() } else { kind.to_uppercase() };
                     out.send(BrokerEvent::OrderInfo { id: d.order.order_id, symbol: d.contract.symbol.to_string(), side, qty: d.order.total_quantity, limit: d.order.limit_price, kind });
                 }
+                Ok(SubscriptionItem::Data(OrderUpdate::ExecutionData(e))) => out.send(fill_event(&e)),
                 Ok(SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(c))) => {
                     out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
                 }
@@ -912,9 +922,24 @@ fn todays_commissions(client: &Client, out: &Out, account: &str) {
         }
     };
     for item in sub.iter() {
-        if let Ok(SubscriptionItem::Data(Executions::CommissionAndFeesReport(c))) = item {
-            out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
+        match item {
+            Ok(SubscriptionItem::Data(Executions::ExecutionData(e))) => out.send(fill_event(&e)),
+            Ok(SubscriptionItem::Data(Executions::CommissionAndFeesReport(c))) => {
+                out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
+            }
+            _ => {}
         }
+    }
+}
+
+fn fill_event(e: &ibapi::orders::ExecutionData) -> BrokerEvent {
+    BrokerEvent::Fill {
+        order_id: e.execution.order_id,
+        exec_id: e.execution.execution_id.clone(),
+        symbol: e.contract.symbol.to_string(),
+        sell: matches!(e.execution.side, ibapi::orders::ExecutionSide::Sold),
+        shares: e.execution.shares,
+        price: e.execution.price,
     }
 }
 
@@ -1095,6 +1120,7 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                         let (q, a) = *e;
                         out.log(format!("ORDER  #{sim_order_id} {} {} {} @ {} limit sent (simulated)", req.side.word(), req.qty, req.symbol, req.limit));
                         out.send(BrokerEvent::OrderInfo { id: sim_order_id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: Some(req.limit), kind: if req.ioc { "LMT IOC".into() } else { "LMT".into() } });
+                        out.send(BrokerEvent::Fill { order_id: sim_order_id, exec_id: format!("sim{sim_order_id}"), symbol: req.symbol.clone(), sell: req.side == crate::orders::Side::Sell, shares: req.qty, price: req.limit });
                         out.send(BrokerEvent::Commission { exec_id: format!("sim{sim_order_id}"), amount: (req.qty * 0.005).max(1.0) });
                         out.send(BrokerEvent::OrderStatus { id: sim_order_id, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(req.limit), terminal: true });
                         out.send(BrokerEvent::Position { symbol: req.symbol, qty: q, avg_cost: a });
@@ -1133,6 +1159,7 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                             }
                             e.0 = new_qty;
                             let (q, a) = *e;
+                            out.send(BrokerEvent::Fill { order_id: pid, exec_id: format!("sim{pid}"), symbol: req.symbol.clone(), sell: req.side == Side::Sell, shares: req.qty, price: entry });
                             out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0) });
                             out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(entry), terminal: true });
                             out.send(BrokerEvent::Position { symbol: req.symbol.clone(), qty: q, avg_cost: a });

@@ -153,8 +153,8 @@ pub fn panel_header(ui: &mut Ui, sym: &str, text: &str, note: &str) {
     ui.horizontal(|ui| {
         ticker_badge(ui, sym, 15.0);
         ui.add_space(2.0);
-        ui.label(RichText::new(text).strong().size(15.0));
-        ui.label(RichText::new(note).size(12.0).color(MUTED));
+        ui.label(RichText::new(text).strong().size(ui_sz(15.0)));
+        ui.label(RichText::new(note).size(ui_sz(12.0)).color(MUTED));
     });
 }
 
@@ -253,9 +253,9 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
                 w.fg_stroke = Stroke::new(1.0, BLUE);
                 w.corner_radius = CornerRadius::same(8);
             }
-            ui.menu_button(RichText::new(tf.label()).strong().size(16.0).color(BLUE), |ui| {
+            ui.menu_button(RichText::new(tf.label()).strong().size(ui_sz(16.0)).color(BLUE), |ui| {
                 for t in Tf::ALL {
-                    if ui.selectable_label(t == tf, RichText::new(t.label()).size(14.0)).clicked() {
+                    if ui.selectable_label(t == tf, RichText::new(t.label()).size(ui_sz(14.0))).clicked() {
                         out.picked = Some(t);
                         ui.close();
                     }
@@ -263,19 +263,19 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
             });
         });
         if !note.is_empty() {
-            ui.label(RichText::new(note).size(12.0).color(MUTED));
+            ui.label(RichText::new(note).size(ui_sz(12.0)).color(MUTED));
         }
         if let Some(name) = &ctl.trade.key_wait {
-            ui.label(RichText::new(format!("Click a price for \"{name}\" (Esc cancels)")).size(12.0).color(AMBER));
+            ui.label(RichText::new(format!("Click a price for \"{name}\" (Esc cancels)")).size(ui_sz(12.0)).color(AMBER));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(RichText::new("Clear").size(12.0)).on_hover_text("Remove all lines on this symbol (Ctrl+Delete). Right-click a single line to remove just that one.").clicked() && !ctl.annots.is_empty() {
+            if ui.button(RichText::new("Clear").size(ui_sz(12.0))).on_hover_text("Remove all lines on this symbol (Ctrl+Delete). Right-click a single line to remove just that one.").clicked() && !ctl.annots.is_empty() {
                 ctl.annots.clear();
                 out.annots_changed = true;
             }
             for (side, label, col) in [(Side::Sell, "Sell", RED), (Side::Buy, "Buy", GREEN)] {
                 let on = ctl.trade.armed == Some(side);
-                let b = egui::Button::new(RichText::new(label).size(12.0).color(if on { BG } else { col })).fill(if on { col } else { col.gamma_multiply(0.12) }).stroke(Stroke::new(1.0, col));
+                let b = egui::Button::new(RichText::new(label).size(ui_sz(12.0)).color(if on { BG } else { col })).fill(if on { col } else { col.gamma_multiply(0.12) }).stroke(Stroke::new(1.0, col));
                 if ui.add(b).on_hover_text(format!("Lay out a {} bracket: click a price on any chart, drag the lines, then press Confirm. (Ctrl+{})", label.to_lowercase(), if side == Side::Buy { "B" } else { "Shift+S" })).clicked() {
                     ctl.trade.armed = if on { None } else { Some(side) };
                     ctl.trade.draft = None;
@@ -284,7 +284,7 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
             }
             for (tool, label, tip) in [(Tool::Trend, "Trend", "Trend line: click two points (Ctrl+T)"), (Tool::HLine, "Level", "Horizontal level: click a price (Ctrl+H)")] {
                 let on = *ctl.tool == tool;
-                if ui.selectable_label(on, RichText::new(label).size(12.0)).on_hover_text(tip).clicked() {
+                if ui.selectable_label(on, RichText::new(label).size(ui_sz(12.0))).on_hover_text(tip).clicked() {
                     *ctl.tool = if on { Tool::None } else { tool };
                     *ctl.pending = None;
                 }

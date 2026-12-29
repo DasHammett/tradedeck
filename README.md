@@ -91,7 +91,7 @@ The market data side has not been tested against a live TWS session (this build 
 
 ## Resizing panels
 
-Every panel can be resized with the mouse: drag the edge of the scanner column, the bar above the Orders / Positions tabs, the strip between the two chart rows, and the gaps between the charts in each row. Sizes are saved automatically when you release the mouse, in `~/.config/tradedeck/layout.json`, and restored on the next start. Settings has a **Reset panel sizes** button (or delete `layout.json`).
+The workspace is dockable (egui_dock). Every panel is a tab: Scanner, Charts A to D, Depth, Order, Time & sales, Orders & positions. Drag a panel's tab onto the edge of another panel to put it beside, above or below it, onto the middle of a panel to stack it as tabs, and drag the gaps between panels to resize them. The **Layout** menu in the top bar switches between saved arrangements, saves the current one under a name, resets it to the built-in arrangement, or deletes it; edits are saved into the arrangement in use as soon as you release the mouse. Arrangements live in `~/.config/tradedeck/dock-layouts.json`. Chart A is the egui-charts 1-minute chart; each chart's timeframe is picked in its own header. Settings > Interface > **Reset panel sizes** resets the arrangement in use. Scanner column widths are still saved in `layout.json`.
 
 ## Scanner
 
@@ -194,3 +194,7 @@ The Orders tab lists today's orders (newest first, with a Cancel button on worki
 - Settings is now a category list (Connection, Market data, Scanner, Bursts, Orders, Keymaps, Interface) with grouped sections, a short explanation under each setting, and a footer with Save and connect / Save / Back (Back discards; "Unsaved changes" shows when something differs).
 - **Keymaps**: each one has a name, a recorded key (click Record key, press the combination; plain letters are refused because they type a ticker), side, type (LMT, STP, STP LMT, TRAIL), offset in cents (the trailing amount for TRAIL), price source (Bid, Ask, or Chart: press the key, then click a price on any chart) and an optional bracket (price base Bid/Ask/Chart, take profit and stop loss in cents from that base; 0 leaves a leg out). Offsets go above the price for a buy and below it for a sell. Size comes from the order panel (shares or $). Confirmation follows the "confirm each order" setting; a box at the bottom shows exactly what will be sent.
 - STP and TRAIL are only triggered by IBKR in regular hours; use STP LMT pre-market. A bracket's stop is always a stop-limit (stop slack in Orders).
+
+## Fonts
+
+Settings > Interface > Fonts: pick the data font (numbers, tables, depth, tape) and the interface font from the fonts installed on the computer, or type the path of any `.ttf` / `.otf` file, and set a size for each (14 pt is the built-in size). Changes apply at once and are saved in `config.json`. Text is centred by measuring each font file (ascent, descent, line gap and capital height), so any font sits in the middle of buttons, rows and chips; the built-in font measures the same as the hand-tuned value it replaced. The egui-charts chart draws its own axis text in the interface font.

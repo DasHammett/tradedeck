@@ -20,13 +20,23 @@ pub struct Layout {
     pub mid_cols: [f32; 3],
     /// Timeframe shown in each chart slot: top row left to right, then the 10s slot of the middle row.
     pub chart_tfs: [crate::market::Tf; 4],
+    /// Orders tab column widths (TIME, SYMBOL, SIDE, TYPE, QTY, PRICE, FILLED, P&L, COMM, STATUS) in points.
+    pub orders_cols: [f32; 10],
+    /// Burst list column widths (AGE, SYM, PRICE, MOVE, VOL) in points.
+    pub burst_cols: [f32; 5],
+    /// Open positions tab column widths in points.
+    pub pos_cols: [f32; 8],
+    /// Depth panel column shares, left to right on the bid side (EXCH, SIZE, PRICE); the ask side mirrors them.
+    pub depth_cols: [f32; 3],
+    /// Time & sales: share of the width taken by the price column.
+    pub tape_cols: [f32; 1],
 }
 
 pub const DEFAULT_TFS: [crate::market::Tf; 4] = [crate::market::Tf::M1, crate::market::Tf::M5, crate::market::Tf::D1, crate::market::Tf::S10];
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { scanner_w: 560.0, scan_cols: [24.0, 62.0, 58.0, 62.0, 52.0, 38.0, 100.0, 66.0], bottom_h: 190.0, top_frac: 0.36, top_cols: [48.0, 26.0, 26.0], mid_cols: [48.0, 38.0, 14.0], chart_tfs: DEFAULT_TFS }
+        Self { scanner_w: 560.0, scan_cols: [24.0, 62.0, 58.0, 62.0, 52.0, 38.0, 100.0, 66.0], bottom_h: 190.0, top_frac: 0.36, top_cols: [48.0, 26.0, 26.0], mid_cols: [48.0, 38.0, 14.0], chart_tfs: DEFAULT_TFS, orders_cols: [86.0, 70.0, 50.0, 100.0, 70.0, 80.0, 130.0, 90.0, 80.0, 100.0], burst_cols: [44.0, 70.0, 62.0, 66.0, 56.0], pos_cols: [90.0, 70.0, 90.0, 90.0, 90.0, 110.0, 80.0, 80.0], depth_cols: [0.32, 0.28, 0.40], tape_cols: [0.5] }
     }
 }
 
@@ -75,12 +85,28 @@ impl Layout {
         if self.scan_cols.iter().any(|v| !v.is_finite() || *v < 10.0 || *v > 500.0) {
             self.scan_cols = d.scan_cols;
         }
+        if self.orders_cols.iter().any(|v| !v.is_finite() || *v < 10.0 || *v > 800.0) {
+            self.orders_cols = d.orders_cols;
+        }
+        if self.burst_cols.iter().any(|v| !v.is_finite() || *v < 10.0 || *v > 800.0) {
+            self.burst_cols = d.burst_cols;
+        }
+        if self.pos_cols.iter().any(|v| !v.is_finite() || *v < 10.0 || *v > 800.0) {
+            self.pos_cols = d.pos_cols;
+        }
+        if self.depth_cols.iter().any(|v| !v.is_finite() || *v < 0.05) || (self.depth_cols.iter().sum::<f32>() - 1.0).abs() > 0.01 {
+            self.depth_cols = d.depth_cols;
+        }
+        if !self.tape_cols[0].is_finite() || !(0.1..=0.9).contains(&self.tape_cols[0]) {
+            self.tape_cols = d.tape_cols;
+        }
         self
     }
 }
 
 /// Moves the divider between columns `i` and `i + 1` by `delta` (in the same units as the
 /// fractions), never letting either column fall below `min`.
+#[allow(dead_code)]
 pub fn drag_divider(cols: &mut [f32], i: usize, delta: f32, min: f32) {
     let pair = cols[i] + cols[i + 1];
     let new_left = (cols[i] + delta).clamp(min.min(pair / 2.0), (pair - min).max(pair / 2.0));

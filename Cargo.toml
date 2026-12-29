@@ -8,6 +8,8 @@ chrono = { version = "0.4.46", default-features = false, features = ["std", "clo
 dirs = "7.0.0"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11"] }
 egui-charts = { version = "=0.3.0-alpha.2", default-features = false, features = ["widget", "ui"] }
+egui_dock = { version = "0.22", features = ["serde"] }
+ttf-parser = "0.25"
 ibapi = { version = "6.2", default-features = false, features = ["sync"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }

@@ -114,7 +114,7 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn store_dir() -> Option<PathBuf> {
+pub(crate) fn store_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("tradedeck"))
 }
 
@@ -131,7 +131,7 @@ fn studies_path() -> Option<PathBuf> {
     store_dir().map(|d| d.join("studies.json"))
 }
 
-fn write_file(path: Option<PathBuf>, text: &str) {
+pub(crate) fn write_file(path: Option<PathBuf>, text: &str) {
     if let Some(path) = path {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
