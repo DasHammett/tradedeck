@@ -64,6 +64,12 @@ pub struct Config {
     pub enrich: bool,
     /// E-mail address sent to the SEC in the User-Agent, as its fair-access rule requires.
     pub sec_contact: String,
+    /// Show a news icon in the scanner for stocks named in a fresh press release.
+    pub news: bool,
+    /// How many minutes an item counts as breaking.
+    pub news_minutes: u32,
+    /// RSS feeds polled for press releases (one per line in Settings).
+    pub news_feeds: Vec<String>,
     /// Weights of the squeeze score (see `intel::squeeze`).
     pub sqz: crate::intel::SqzWeights,
     pub font: FontCfg,
@@ -116,6 +122,9 @@ impl Default for Config {
             scan_min_dollar_min: 5000.0,
             enrich: true,
             sec_contact: String::new(),
+            news: true,
+            news_minutes: 60,
+            news_feeds: crate::news::DEFAULT_FEEDS.iter().map(|s| s.to_string()).collect(),
             sqz: Default::default(),
             font: FontCfg::default(),
         }

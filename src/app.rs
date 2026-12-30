@@ -268,6 +268,10 @@ pub struct App {
     enrich_rx: Option<std::sync::mpsc::Receiver<crate::enrich::Event>>,
     enrich_contact: Option<String>,
     enrich_watched: Vec<String>,
+    news_feed: Option<crate::news::Feed>,
+    news_rx: Option<std::sync::mpsc::Receiver<crate::news::Event>>,
+    news_key: Option<(Vec<String>, String)>,
+    news: std::sync::Arc<crate::news::NewsMap>,
     intel: std::collections::HashMap<String, crate::intel::SymbolData>,
     short: std::sync::Arc<std::collections::HashMap<String, crate::intel::ShortRec>>,
     float_over: std::collections::HashMap<String, f64>,
@@ -665,6 +669,10 @@ impl App {
             enrich_rx: None,
             enrich_contact: None,
             enrich_watched: vec![],
+            news_feed: None,
+            news_rx: None,
+            news_key: None,
+            news: Default::default(),
             intel: Default::default(),
             short: Default::default(),
             float_over: dirs::config_dir().map(|d| d.join("tradedeck").join("float.csv")).and_then(|p| std::fs::read_to_string(p).ok()).map(|t| crate::intel::parse_float_csv(&t)).unwrap_or_default(),
@@ -829,6 +837,47 @@ impl App {
             self.enricher = Some(crate::enrich::Enricher::start(contact, tx, move || c.request_repaint()));
             self.enrich_rx = Some(rx);
             self.refresh_scan();
+        }
+    }
+
+    /// Start, restart or stop the press-wire poller when its settings change.
+    fn manage_news(&mut self, ctx: &egui::Context) {
+        let sim = std::env::var("TRADEDECK_SIM").is_ok();
+        if sim && self.news.is_empty() {
+            // The simulator has no network: a few made-up items so the icon can be seen.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let mut map = crate::news::NewsMap::new();
+            for (i, (sym, title, ago)) in [("ABCD", "Example Corp. announces FDA approval of its lead drug (Nasdaq: ABCD)", 120u64), ("NRVX", "Sample Inc. enters a merger agreement (NYSE: NRVX)", 2400), ("KLMP", "An older headline (Nasdaq: KLMP)", 7200)].iter().enumerate() {
+                map.insert(sym.to_string(), vec![crate::news::NewsItem { title: title.to_string(), link: format!("https://example.com/news/{i}"), ts: now - ago, source: "prnewswire.com".into() }]);
+            }
+            self.news = std::sync::Arc::new(map);
+        }
+        let want = if self.cfg.news && !sim { Some((self.cfg.news_feeds.iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect::<Vec<_>>(), self.cfg.sec_contact.clone())) } else { None };
+        if want == self.news_key && (self.news_feed.is_some() || want.is_none()) {
+            return;
+        }
+        self.news_feed = None;
+        self.news_rx = None;
+        self.news_key = want.clone();
+        if let Some((urls, contact)) = want {
+            if urls.is_empty() {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = ctx.clone();
+            self.news_feed = Some(crate::news::Feed::start(urls, contact, tx, move || c.request_repaint()));
+            self.news_rx = Some(rx);
+        }
+    }
+
+    fn pump_news(&mut self) {
+        let Some(rx) = &self.news_rx else { return };
+        let events: Vec<crate::news::Event> = rx.try_iter().collect();
+        for e in events {
+            match e {
+                crate::news::Event::News(map) => self.news = map,
+                crate::news::Event::Status(m) => self.log(&m),
+            }
         }
     }
 
@@ -1253,6 +1302,8 @@ impl eframe::App for App {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
         self.manage_enrich(ctx);
+        self.manage_news(ctx);
+        self.pump_news();
         self.pump();
         self.pump_enrich();
         self.handle_typing(ctx);
@@ -1457,7 +1508,7 @@ impl egui_dock::TabViewer for Viewer<'_> {
                 let counts = app.scanner.counts();
                 let burst_click = bursts_panel(ui, &app.bursts, &app.cfg.burst, app.scan_watched.len(), fc.live, &mut app.layout.burst_cols);
                 ui.add_space(10.0);
-                let s = scanner(ui, &app.scan_view, &app.scan_info, ScanCtx { connected: fc.live, received: app.scanner.received, current: &app.market.symbol, counts, on: &mut app.scan_on, cols: &mut app.layout.scan_cols });
+                let s = scanner(ui, &app.scan_view, &app.scan_info, ScanCtx { connected: fc.live, received: app.scanner.received, current: &app.market.symbol, counts, on: &mut app.scan_on, cols: &mut app.layout.scan_cols, news: &app.news, news_window: if app.cfg.news { app.cfg.news_minutes as u64 * 60 } else { 0 } });
                 o.clicked_symbol = s.clicked.or(burst_click);
                 o.open_filters |= s.filters;
                 o.toggled |= s.toggled;
@@ -1792,8 +1843,27 @@ impl App {
             srow(ui, "Fetch", "FLOAT, MCAP, SQZ and INTEL come from public SEC and FINRA data.", |ui| {
                 ui.checkbox(&mut self.edit.enrich, "add the extra columns");
             });
-            srow(ui, "SEC contact e-mail", "The SEC requires a real contact address in each request.", |ui| {
+            srow(ui, "SEC contact e-mail", "The SEC requires a real contact address in each request. It is also sent to the news feeds.", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.edit.sec_contact).hint_text("you@example.com").desired_width(300.0));
+            });
+        });
+        section(ui, "Breaking news (press-wire RSS)", |ui| {
+            srow(ui, "News icon", "A press release that names a stock, e.g. (Nasdaq: ABCD), puts an icon in the scanner. Click it to open the release in the browser.", |ui| {
+                ui.checkbox(&mut self.edit.news, "show it");
+            });
+            srow(ui, "Counts as breaking for", "Minutes. The icon is amber for the first 15.", |ui| {
+                ui.add(egui::DragValue::new(&mut self.edit.news_minutes).range(5..=1440).suffix(" min"));
+            });
+            srow(ui, "Feeds", "One RSS address per line, checked every minute. Add Business Wire or any other feed here.", |ui| {
+                let mut text = self.edit.news_feeds.join("\n");
+                if ui.add(egui::TextEdit::multiline(&mut text).desired_rows(4).desired_width(520.0).font(egui::TextStyle::Monospace)).changed() {
+                    self.edit.news_feeds = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+                }
+            });
+            srow(ui, "", "", |ui| {
+                if ui.button("Restore the default feeds").clicked() {
+                    self.edit.news_feeds = crate::news::DEFAULT_FEEDS.iter().map(|s| s.to_string()).collect();
+                }
             });
         });
     }
@@ -2682,6 +2752,9 @@ struct ScanCtx<'a> {
     counts: [usize; 5],
     on: &'a mut [bool; 5],
     cols: &'a mut [f32; 8],
+    news: &'a crate::news::NewsMap,
+    /// How long an item counts as breaking, in seconds (0 = no icons).
+    news_window: u64,
 }
 
 #[derive(Default)]
@@ -2690,6 +2763,19 @@ struct ScanOut {
     filters: bool,
     toggled: bool,
     cols_changed: bool,
+}
+
+/// A small newspaper: a rounded page with a heading block and text lines.
+fn news_icon(ui: &Ui, rect: Rect, col: Color32) {
+    let p = ui.painter();
+    let r = Rect::from_center_size(rect.center(), Vec2::new(16.0, 13.0));
+    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, col), StrokeKind::Inside);
+    p.rect_filled(Rect::from_min_size(r.min + Vec2::new(3.0, 3.0), Vec2::new(4.0, 4.0)), 0.0, col);
+    for k in 0..3 {
+        let y = r.min.y + 3.5 + k as f32 * 2.8;
+        let x0 = if k == 0 { r.min.x + 9.0 } else { r.min.x + 3.0 };
+        p.line_segment([Pos2::new(x0, y), Pos2::new(r.max.x - 3.0, y)], Stroke::new(1.0, col));
+    }
 }
 
 fn pill(ui: &mut Ui, text: &str, col: Color32) {
@@ -2811,8 +2897,24 @@ fn scanner(ui: &mut Ui, rows: &[crate::scan::Merged], infos: &[crate::intel::Row
             let dash = |ui: &mut Ui| {
                 ui.label(RichText::new("-").font(mono(15.0)).color(MUTED));
             };
+            let fresh: Vec<&crate::news::NewsItem> = cx.news.get(&crate::enrich::norm_symbol(&m.symbol)).map(|v| v.iter().filter(|n| now.saturating_sub(n.ts) <= cx.news_window).collect()).unwrap_or_default();
             cell(0, &mut |ui| {
-                ui.label(RichText::new(format!("{}", i + 1)).font(font.clone()).color(MUTED));
+                // Breaking news replaces the row number with a clickable icon.
+                if let Some(newest) = fresh.first() {
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), Sense::click());
+                    let col = if now.saturating_sub(newest.ts) <= 15 * 60 { AMBER } else { BLUE };
+                    news_icon(ui, rect, if r.hovered() { col } else { col.gamma_multiply(0.85) });
+                    let tip = fresh.iter().take(3).map(|n| format!("{}\n   {} · {}", n.title, n.source, crate::news::age(n.ts, now))).collect::<Vec<_>>().join("\n\n");
+                    let r = r.on_hover_text(format!("{tip}\n\nClick to open the newest in the browser"));
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        let _ = open::that_detached(&newest.link);
+                    }
+                } else {
+                    ui.label(RichText::new(format!("{}", i + 1)).font(font.clone()).color(MUTED));
+                }
             });
             cell(1, &mut |ui| {
                 let col = if selected { BLUE } else { TEXT };
@@ -2963,16 +3065,10 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         ui.horizontal(|ui| {
             ui.set_min_height(20.0);
             ui.label(RichText::new("ORDER").size(ui_sz(11.0)).color(MUTED).strong());
-            let (t, c) = if env.paper { ("PAPER", GREEN) } else { ("LIVE", RED) };
-            ui.label(RichText::new(format!(" {t} ")).size(ui_sz(11.0)).color(c).background_color(c.gamma_multiply(0.22)).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if env.position.abs() >= 0.5 {
-                    let c = if env.position > 0.0 { GREEN } else { RED };
-                    ui.label(RichText::new(format!("{} {} @ {}", if env.position > 0.0 { "LONG" } else { "SHORT" }, env.position.abs(), fmt_price(env.avg))).font(mono(13.0)).color(c));
-                } else {
-                    ui.label(RichText::new("no position").size(ui_sz(12.0)).color(MUTED));
-                }
-            });
+            // Paper is the normal case and says nothing; a live account is flagged.
+            if !env.paper {
+                ui.label(RichText::new(" LIVE ").size(ui_sz(11.0)).color(RED).background_color(RED.gamma_multiply(0.22)).strong());
+            }
         });
         // size: shares or dollars
         let mut typed = false;
@@ -3091,8 +3187,6 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
             Some(("Connect to TWS to trade.".to_string(), MUTED))
         } else if !st.msg.is_empty() {
             Some((st.msg.clone(), AMBER))
-        } else if !st.status.is_empty() {
-            Some((format!("Last order: {}", st.status), MUTED))
         } else {
             match &buy {
                 Ok(p) => Some((format!("Buy {} sh, limit {}, about ${:.0}", p.qty, fmt_price(p.limit), p.notional()), MUTED)),
@@ -3332,12 +3426,6 @@ fn depth(ui: &mut Ui, live: Option<&DepthView>, cols: &mut [f32; 3]) {
     });
     if is_demo {
         ui.label(RichText::new("Possible hidden seller · IEX @ 5.71 · 6 refills, 1,280 sh executed (demo)").size(ui_sz(12.0)).color(AMBER));
-    } else {
-        let from = if d.exchanges.is_empty() { "none yet".to_string() } else { d.exchanges.join(", ") };
-        ui.label(RichText::new(format!("Depth feeds: {from}")).size(ui_sz(11.0)).color(MUTED));
-        if !d.top_only.is_empty() {
-            ui.add(egui::Label::new(RichText::new(format!("Top of book only (no depth permission): {}", d.top_only.join(", "))).size(ui_sz(11.0)).color(MUTED)).wrap());
-        }
     }
 }
 

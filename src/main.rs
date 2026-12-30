@@ -16,6 +16,7 @@ mod keymap;
 mod layout;
 mod market;
 mod model;
+mod news;
 mod orders;
 mod scan;
 mod theme;
