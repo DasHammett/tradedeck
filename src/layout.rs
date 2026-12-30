@@ -36,7 +36,7 @@ pub const DEFAULT_TFS: [crate::market::Tf; 4] = [crate::market::Tf::M1, crate::m
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { scanner_w: 560.0, scan_cols: [24.0, 62.0, 58.0, 62.0, 52.0, 38.0, 100.0, 66.0], bottom_h: 190.0, top_frac: 0.36, top_cols: [48.0, 26.0, 26.0], mid_cols: [48.0, 38.0, 14.0], chart_tfs: DEFAULT_TFS, orders_cols: [96.0, 70.0, 68.0, 128.0, 70.0, 80.0, 130.0, 90.0, 80.0, 100.0], burst_cols: [44.0, 70.0, 62.0, 66.0, 56.0], pos_cols: [90.0, 70.0, 90.0, 90.0, 90.0, 110.0, 80.0, 80.0], depth_cols: [0.32, 0.28, 0.40], tape_cols: [0.5] }
+        Self { scanner_w: 560.0, scan_cols: [24.0, 62.0, 58.0, 62.0, 52.0, 38.0, 100.0, 66.0], bottom_h: 190.0, top_frac: 0.36, top_cols: [48.0, 26.0, 26.0], mid_cols: [48.0, 38.0, 14.0], chart_tfs: DEFAULT_TFS, orders_cols: [96.0, 70.0, 68.0, 128.0, 70.0, 80.0, 156.0, 90.0, 80.0, 100.0], burst_cols: [44.0, 70.0, 62.0, 66.0, 56.0], pos_cols: [90.0, 70.0, 90.0, 90.0, 90.0, 110.0, 80.0, 80.0], depth_cols: [0.32, 0.28, 0.40], tape_cols: [0.5] }
     }
 }
 

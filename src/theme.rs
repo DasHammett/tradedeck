@@ -202,6 +202,15 @@ pub fn fmt_price(p: f64) -> String {
     }
 }
 
+/// A price with one more decimal (the Orders tab): fills at a fraction of a cent show up.
+pub fn fmt_price3(p: f64) -> String {
+    if p.abs() < 1.0 {
+        format!("{p:.4}")
+    } else {
+        format!("{p:.3}")
+    }
+}
+
 /// Whole shares with thousands separators.
 pub fn fmt_size(s: f64) -> String {
     let n = s.round() as i64;

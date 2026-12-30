@@ -768,19 +768,20 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
         let (avg, dir) = if l.avg > 0.0 { (l.avg, l.dir) } else { (l.entry, if long { 1.0 } else { -1.0 }) };
         let pnl_col = |v: f64| if v > 0.005 { GREEN } else if v < -0.005 { RED } else { TEXT };
         // One line: "Type: size@price (projected) - unrealized".
-        let mut rows: Vec<(String, Color32)> = vec![(format!("{name}: "), col), (format!("{}@{}", fmt_size(l.qty), fmt_price(price)), TEXT)];
+        let mut rows: Vec<(String, Color32)> = vec![(format!("{name}: "), col), (format!("{} @ {}", fmt_size(l.qty), fmt_price(price)), TEXT)];
         let has_position = l.avg > 0.0 || l.filled;
         let unreal = (l.last - avg) * l.qty * dir;
         let proj = (price - avg) * l.qty * dir;
         match l.kind {
+            // The position is only its size; the price and P&L are on the other lines and in the header.
             LegKind::Entry if l.filled => {
-                rows.push((" - ".into(), MUTED));
-                rows.push((money_text(unreal), pnl_col(unreal)));
+                rows.truncate(1);
+                rows.push((fmt_size(l.qty), TEXT));
             }
             LegKind::Entry if sell_entry => {
                 rows.push((format!(" ({})", money_text(proj)), pnl_col(proj)));
                 if has_position && l.last > 0.0 {
-                    rows.push((" - ".into(), MUTED));
+                    rows.push((" / ".into(), MUTED));
                     rows.push((money_text(unreal), pnl_col(unreal)));
                 }
             }
@@ -788,7 +789,7 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
             _ => {
                 rows.push((format!(" ({})", money_text(proj)), pnl_col(proj)));
                 if has_position && l.last > 0.0 {
-                    rows.push((" - ".into(), MUTED));
+                    rows.push((" / ".into(), MUTED));
                     rows.push((money_text(unreal), pnl_col(unreal)));
                 }
             }

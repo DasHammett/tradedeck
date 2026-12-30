@@ -53,7 +53,8 @@ pub enum BrokerEvent {
     /// A bracket was sent: the ids and prices of its legs, so the charts can keep its lines and move them.
     BracketSent(BracketLegs),
     /// Commission and fees of one execution (the id lets the app count each only once).
-    Commission { exec_id: String, amount: f64 },
+    /// `realized` is TWS's own realized P&L (net of commissions) on a closing execution.
+    Commission { exec_id: String, amount: f64, realized: Option<f64> },
     /// One execution (a fill, or part of one) of an order: what the Orders tab needs for its P&L and commission columns.
     Fill { order_id: i32, exec_id: String, symbol: String, sell: bool, shares: f64, price: f64, replay: bool },
 }
@@ -918,8 +919,8 @@ fn order_feed(client: &Client, out: &Out, stop: &Arc<AtomicBool>, book: &OrderBo
                     out.send(fill_event(&e, false))
                 }
                 Ok(SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(c))) => {
-                    out.log(format!("FEES   exec {} ${:.2}", c.execution_id, c.commission_and_fees));
-                    out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
+                    out.log(format!("FEES   exec {} ${:.2} realized {:?}", c.execution_id, c.commission_and_fees, c.realized_pnl));
+                    out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees, realized: c.realized_pnl.filter(|v| v.is_finite() && v.abs() < 1e12) });
                 }
                 Ok(SubscriptionItem::Notice(n)) => out.log(format!("ORDER  TWS notice: {n:?}")),
                 Err(e) => out.log(format!("ORDER  update stream: {e}")),
@@ -945,7 +946,7 @@ fn todays_commissions(client: &Client, out: &Out, account: &str) {
         match item {
             Ok(SubscriptionItem::Data(Executions::ExecutionData(e))) => out.send(fill_event(&e, true)),
             Ok(SubscriptionItem::Data(Executions::CommissionAndFeesReport(c))) => {
-                out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees });
+                out.send(BrokerEvent::Commission { exec_id: c.execution_id, amount: c.commission_and_fees, realized: c.realized_pnl.filter(|v| v.is_finite() && v.abs() < 1e12) });
             }
             _ => {}
         }
@@ -1142,7 +1143,9 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                         out.log(format!("ORDER  #{sim_order_id} {} {} {} @ {} limit sent (simulated)", req.side.word(), req.qty, req.symbol, req.limit));
                         out.send(BrokerEvent::OrderInfo { id: sim_order_id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: Some(req.limit), kind: if req.ioc { "LMT IOC".into() } else { "LMT".into() }, parent: 0 });
                         out.send(BrokerEvent::Fill { order_id: sim_order_id, exec_id: format!("sim{sim_order_id}"), symbol: req.symbol.clone(), sell: req.side == crate::orders::Side::Sell, shares: req.qty, price: req.limit, replay: false });
-                        out.send(BrokerEvent::Commission { exec_id: format!("sim{sim_order_id}"), amount: (req.qty * 0.005).max(1.0) });
+                        let comm = (req.qty * 0.005).max(1.0);
+                        let realized = (req.side == crate::orders::Side::Sell).then(|| (req.limit - a) * req.qty - comm);
+                        out.send(BrokerEvent::Commission { exec_id: format!("sim{sim_order_id}"), amount: comm, realized });
                         out.send(BrokerEvent::OrderStatus { id: sim_order_id, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(req.limit), terminal: true });
                         out.send(BrokerEvent::Position { symbol: req.symbol, qty: q, avg_cost: a });
                     }
@@ -1181,7 +1184,7 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                             e.0 = new_qty;
                             let (q, a) = *e;
                             out.send(BrokerEvent::Fill { order_id: pid, exec_id: format!("sim{pid}"), symbol: req.symbol.clone(), sell: req.side == Side::Sell, shares: req.qty, price: entry, replay: false });
-                            out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0) });
+                            out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0), realized: None });
                             out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(entry), terminal: true });
                             out.send(BrokerEvent::Position { symbol: req.symbol.clone(), qty: q, avg_cost: a });
                         } else {

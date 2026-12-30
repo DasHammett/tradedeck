@@ -257,10 +257,46 @@ impl EcChart {
         self.saved_drawings = self.chart.save_drawings().and_then(|saved| saved.to_json()).unwrap_or_default();
     }
 
+    /// The library follows a new bar by resetting the space on the right to its default, which throws away
+    /// the space the user made by panning or zooming. That is turned off; `sync` does the following itself.
+    fn keep_view_options(&mut self) {
+        if self.chart.chart_options().time_scale.shift_visible_range_on_new_bar {
+            let mut o = self.chart.chart_options().clone();
+            o.time_scale.shift_visible_range_on_new_bar = false;
+            self.chart.set_chart_options(o);
+        }
+    }
+
+    /// The countdown needs the instant the forming bar ends. Left to the library it works that out from an exchange
+    /// session, which has no hours for these symbols: the bars of the pre-market or after hours fall outside it and
+    /// no countdown is drawn. The bar ends where the next one opens, whatever the session says. Bars of a day or
+    /// more are left to the library.
+    fn set_bar_close(&mut self, tf: Tf) {
+        let step = tf.secs();
+        let close = (step < 86_400).then(|| DateTime::from_timestamp(((now_secs() / step + 1) * step) as i64, 0)).flatten();
+        self.chart.set_bar_close_time(close);
+    }
+
+    /// How far the right edge of the view is from the newest bar, in bars: positive is empty space on the right.
+    fn view_offset(&self) -> Option<f32> {
+        let r = self.chart.visible_logical_range()?;
+        let n = self.chart.bars(SeriesId::MAIN).len();
+        (n > 0).then(|| r.right - (n as f32 - 1.0))
+    }
+
     /// Pushes new or changed candles into the chart, or replaces its data when the symbol, timeframe or
     /// history changed. The chart itself is never rebuilt, so studies and settings stay.
-    fn sync(&mut self, symbol: &str, tf: Tf, candles: &[Candle]) {
+    fn sync(&mut self, symbol: &str, tf: Tf, candles: &[Candle], dragging: bool) {
+        self.sync_data(symbol, tf, candles, dragging);
+        // Changing the symbol or timeframe makes the chart forget its clock and the end of the bar, which the
+        // countdown needs, so they are given again on every frame, after the data.
+        self.chart.set_server_time(Some(chrono::Utc::now()));
+        self.set_bar_close(tf);
+    }
+
+    fn sync_data(&mut self, symbol: &str, tf: Tf, candles: &[Candle], dragging: bool) {
         let (Some(first), Some(last)) = (candles.first(), candles.last()) else { return };
+        self.keep_view_options();
         let demo = last.t < 1_000_000_000;
         // A history that starts later than before is just the rolling window sliding as bars are added: that is
         // not a reload (reloading re-centres the view), only older data or another symbol/timeframe is.
@@ -288,9 +324,16 @@ impl EcChart {
             return;
         }
         // update() merges a bar by its opening time: the forming bar is replaced, a new one is appended.
+        // The view is the user's: a new bar moves it by one bar so the chart keeps its place, it never resets it.
+        let appended = last.t > self.last_t;
+        let offset = if appended && !dragging { self.view_offset() } else { None };
         let from = candles.partition_point(|c| c.t < self.last_t);
         for c in &candles[from..] {
             self.chart.update(SeriesId::MAIN, bar(self.stamp(c, demo, tf), c));
+        }
+        if let Some(off) = offset.filter(|o| *o >= -1.5) {
+            // Near the live edge the view follows the new bar with the space on the right the user left.
+            self.chart.scroll_to_position(off, false);
         }
         self.first_t = first.t;
         self.last_t = last.t;
@@ -374,7 +417,8 @@ impl EcChart {
     /// Draws toolbars and chart. Returns the timeframe the user picked in the toolbar, if any, and whether
     /// the pointer is over the chart (typing a ticker works while it is).
     pub fn show(&mut self, ui: &mut egui::Ui, symbol: &str, tf: Tf, candles: &[Candle], trade: &mut TradeUi, env: &TradeEnv, live: &[LiveLine]) -> EcOut {
-        self.sync(symbol, tf, candles);
+        let dragging = ui.input(|i| i.pointer.any_down());
+        self.sync(symbol, tf, candles, dragging);
         let mut out = EcOut::default();
         let mut picked = None;
         if trade.draft.as_ref().is_some_and(|d| d.symbol != symbol) {
@@ -566,4 +610,132 @@ pub struct EcOut {
     pub cancel_orders: bool,
     /// A line of a sent order was dropped on a new price.
     pub modify: Option<(i32, f64)>,
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    fn candle(i: u64) -> Candle {
+        let p = 10.0 + (i % 7) as f64 * 0.01;
+        Candle { t: 1_700_000_000 + i * 60, o: p, h: p + 0.02, l: p - 0.02, c: p + 0.01, v: 100.0 }
+    }
+
+
+    fn candle_at(t: u64) -> Candle {
+        Candle { t, o: 10.0, h: 10.05, l: 9.95, c: 10.02, v: 100.0 }
+    }
+
+    /// The countdown the chart draws under the last price tag (`mm:ss`), if any.
+    fn countdown(ctx: &egui::Context, ec: &mut EcChart, t: f64) -> Option<String> {
+        fn walk(s: &egui::Shape, out: &mut Option<String>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    // the tag holds the price, then the countdown on a line of its own
+                    if let Some((_, last)) = t.galley.text().rsplit_once('\n') {
+                        let b = last.as_bytes();
+                        if b.len() == 5 && b[2] == b':' {
+                            *out = Some(last.to_string());
+                        }
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0)));
+        input.time = Some(t);
+        let mut out = ctx.run_ui(input, |ui| {
+            ec.chart.show(ui);
+        });
+        out.textures_delta.clear();
+        let mut found = None;
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut found);
+        }
+        found
+    }
+
+    /// The time left until the next bar is drawn, also when the newest bar is a few minutes old (a thin stock has
+    /// no trade for a while) and after the symbol changed (which makes the chart forget its clock).
+    #[test]
+    fn countdown_is_drawn() {
+        let now = now_secs();
+        for (name, back) in [("current bar", 0u64), ("bar 3 minutes old", 180)] {
+            let ctx = egui::Context::default();
+            let mut ec = EcChart::new();
+            let last = now / 60 * 60 - back;
+            let candles: Vec<Candle> = (0..200u64).map(|i| candle_at(last - (199 - i) * 60)).collect();
+            ec.sync("TEST", Tf::M1, &candles, false);
+            let mut seen = None;
+            for k in 0..6 {
+                seen = countdown(&ctx, &mut ec, k as f64 * 0.1);
+            }
+            let text = seen.unwrap_or_else(|| panic!("{name}: no countdown"));
+            let secs: u64 = text[..2].parse::<u64>().unwrap() * 60 + text[3..].parse::<u64>().unwrap();
+            assert!(secs <= 60, "{name}: {text}");
+            // another symbol: the clock is given again
+            ec.sync("OTHER", Tf::M1, &candles, false);
+            let mut seen = None;
+            for k in 0..6 {
+                seen = countdown(&ctx, &mut ec, 1.0 + k as f64 * 0.1);
+            }
+            assert!(seen.is_some(), "{name}: no countdown after a symbol change");
+        }
+    }
+
+    fn frame(ctx: &egui::Context, ec: &mut EcChart, t: f64) {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0)));
+        input.time = Some(t);
+        let mut out = ctx.run_ui(input, |ui| {
+            ec.chart.show(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Distance of the right edge of the view from the last bar, in bars, and the bars shown.
+    fn edge(ec: &EcChart, _n: usize) -> (f64, f64) {
+        // the chart keeps every bar it was given, so measure against its own count
+        let n = ec.chart.bars(SeriesId::MAIN).len();
+        let r = ec.chart.visible_logical_range().unwrap();
+        (r.right as f64 - (n as f64 - 1.0), r.right as f64 - r.left as f64)
+    }
+
+    /// A new bar must leave the view where the user put it: the space on the right stays as it was near the
+    /// live edge, and a view scrolled back stays on its bars. The window slides as in the app (oldest bar drops).
+    #[test]
+    fn a_new_bar_does_not_reset_the_view() {
+        for pos in [2.5_f32, 30.0, 10.0, 0.0, -1.0, -10.0, -60.0] {
+            let ctx = egui::Context::default();
+            let mut ec = EcChart::new();
+            let mut candles: Vec<Candle> = (0..200).map(candle).collect();
+            ec.sync("TEST", Tf::M1, &candles, false);
+            frame(&ctx, &mut ec, 0.0);
+            frame(&ctx, &mut ec, 0.1);
+            ec.chart.scroll_to_position(pos, false);
+            frame(&ctx, &mut ec, 0.2);
+            let (start, span) = edge(&ec, 200);
+            for k in 0..5u64 {
+                // the forming bar changes first, then a new one opens and the oldest drops
+                let mut forming = candles.last().cloned().unwrap();
+                forming.c += 0.05;
+                *candles.last_mut().unwrap() = forming;
+                ec.sync("TEST", Tf::M1, &candles, false);
+                frame(&ctx, &mut ec, 0.3 + k as f64);
+                candles.push(candle(200 + k));
+                candles.remove(0);
+                ec.sync("TEST", Tf::M1, &candles, false);
+                frame(&ctx, &mut ec, 0.4 + k as f64);
+                frame(&ctx, &mut ec, 0.5 + k as f64);
+            }
+            let (now, span_now) = edge(&ec, 200);
+            // Near the live edge the space on the right is kept; scrolled back the view stays on its bars, which
+            // the library measures from the newest bar, so the distance grows by one per bar.
+            let want = if pos >= -1.5 { start } else { start - 5.0 };
+            assert!((now - want).abs() < 0.05, "pos {pos}: offset {start} -> {now}, wanted {want}");
+            assert!((span_now - span).abs() < 0.05, "pos {pos}: zoom changed {span} -> {span_now}");
+        }
+    }
 }
