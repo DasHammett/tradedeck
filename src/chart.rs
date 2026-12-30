@@ -103,6 +103,11 @@ pub struct LiveLine {
     pub side: Side,
     /// The entry already filled: its line is the position, and cannot be moved.
     pub filled: bool,
+    /// Average cost of the position in this symbol (0 when there is none), the last price, and +1 for a
+    /// long position (-1 short): what the unrealized and projected P&L in the label are measured from.
+    pub avg: f64,
+    pub last: f64,
+    pub dir: f64,
 }
 
 pub struct ChartCtl<'a> {
@@ -721,8 +726,11 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
             continue;
         }
         let long = l.side == Side::Buy;
-        let dir = if long { 1.0 } else { -1.0 };
+        let sell_entry = l.kind == LegKind::Entry && !l.filled && !long;
+        // A working sell is a take-profit (green) above the position's average cost and a stop (orange) below it.
+        let below_cost = sell_entry && l.avg > 0.0 && price < l.avg - 1e-9;
         let col = match l.kind {
+            LegKind::Entry if sell_entry => if below_cost { STOP_COL } else { TARGET_COL },
             LegKind::Entry => BLUE,
             LegKind::Target => TARGET_COL,
             LegKind::Stop => STOP_COL,
@@ -756,10 +764,35 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
             LegKind::Target => "TARGET",
             LegKind::Stop => "STOP",
         };
-        let label = match l.kind {
-            LegKind::Entry => format!("{name} {} @ {}", l.qty, fmt_price(price)),
-            _ => format!("{name} {} · {}", fmt_price(price), money_text((price - l.entry) * l.qty * dir)),
-        };
+        // What the position is worth now and what this order would make if it filled, against the average cost.
+        let (avg, dir) = if l.avg > 0.0 { (l.avg, l.dir) } else { (l.entry, if long { 1.0 } else { -1.0 }) };
+        let pnl_col = |v: f64| if v > 0.005 { GREEN } else if v < -0.005 { RED } else { TEXT };
+        // One line: "Type: size@price (projected) - unrealized".
+        let mut rows: Vec<(String, Color32)> = vec![(format!("{name}: "), col), (format!("{}@{}", fmt_size(l.qty), fmt_price(price)), TEXT)];
+        let has_position = l.avg > 0.0 || l.filled;
+        let unreal = (l.last - avg) * l.qty * dir;
+        let proj = (price - avg) * l.qty * dir;
+        match l.kind {
+            LegKind::Entry if l.filled => {
+                rows.push((" - ".into(), MUTED));
+                rows.push((money_text(unreal), pnl_col(unreal)));
+            }
+            LegKind::Entry if sell_entry => {
+                rows.push((format!(" ({})", money_text(proj)), pnl_col(proj)));
+                if has_position && l.last > 0.0 {
+                    rows.push((" - ".into(), MUTED));
+                    rows.push((money_text(unreal), pnl_col(unreal)));
+                }
+            }
+            LegKind::Entry => {}
+            _ => {
+                rows.push((format!(" ({})", money_text(proj)), pnl_col(proj)));
+                if has_position && l.last > 0.0 {
+                    rows.push((" - ".into(), MUTED));
+                    rows.push((money_text(unreal), pnl_col(unreal)));
+                }
+            }
+        }
         let mut x = plot.min.x;
         while x < plot.max.x {
             pc.line_segment([Pos2::new(x, yy), Pos2::new((x + 6.0).min(plot.max.x), yy)], Stroke::new(1.3, col));
@@ -768,11 +801,27 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
         let tag = Rect::from_center_size(Pos2::new(tag_x, yy), Vec2::new(52.0, 18.0));
         p.rect_filled(tag, CornerRadius::same(3), col);
         p.text(tag.center(), Align2::CENTER_CENTER, fmt_price(price), mono(13.0), BG);
-        let galley = pc.layout_no_wrap(label, mono(12.0), col);
-        let box_r = Rect::from_min_size(Pos2::new(plot.min.x + 8.0, yy - galley.size().y / 2.0 - 3.0), galley.size() + Vec2::new(12.0, 6.0));
+        let galleys: Vec<_> = rows.into_iter().map(|(t, c)| (pc.layout_no_wrap(t, mono(12.0), c), c)).collect();
+        let w: f32 = galleys.iter().map(|g| g.0.size().x).sum();
+        let h = galleys.iter().map(|g| g.0.size().y).fold(0.0, f32::max);
+        let size = Vec2::new(w, h) + Vec2::new(12.0, 4.0);
+        // Targets and take-profit sells put their box above the line, stops and sells under cost below it.
+        let top = match l.kind {
+            LegKind::Target => yy - size.y - 2.0,
+            LegKind::Stop => yy + 2.0,
+            LegKind::Entry if sell_entry => if below_cost { yy + 2.0 } else { yy - size.y - 2.0 },
+            LegKind::Entry => yy - size.y / 2.0,
+        };
+        let top = top.clamp(plot.min.y + 2.0, (plot.max.y - size.y - 2.0).max(plot.min.y + 2.0));
+        let box_r = Rect::from_min_size(Pos2::new(plot.min.x + 8.0, top), size);
         pc.rect_filled(box_r, CornerRadius::same(4), CARD);
         pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
-        pc.galley(box_r.min + Vec2::new(6.0, 3.0), galley, col);
+        let mut tx = box_r.min.x + 6.0;
+        for (g, c) in galleys {
+            let gw = g.size().x;
+            pc.galley(Pos2::new(tx, box_r.min.y + 2.0), g, c);
+            tx += gw;
+        }
     }
 }
 

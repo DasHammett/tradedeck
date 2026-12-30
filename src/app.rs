@@ -66,14 +66,24 @@ struct Account {
     realized: Option<f64>,
     /// Commissions and fees of today's executions, and which executions are already counted.
     commissions: f64,
-    seen_execs: std::collections::HashSet<String>,
+    /// Last non-zero TWS average cost per symbol (kept after the position closes, for sells that have no buy seen here).
+    last_avg: std::collections::HashMap<String, f64>,
+    /// Which execution was a buy or a sell, and of what symbol, so a late commission lands on the right cost.
+    exec_side: std::collections::HashMap<String, (String, bool)>,
     /// Per-order figures for the Orders tab, built from executions: commission by execution, the order each
     /// execution belongs to, the running average cost per symbol, and the P&L realised by each sell order.
     exec_comm: std::collections::HashMap<String, f64>,
     exec_order: std::collections::HashMap<String, i32>,
-    basis: std::collections::HashMap<String, (f64, f64)>,
+    basis: std::collections::HashMap<String, (f64, f64, f64)>,
     order_pnl: std::collections::HashMap<i32, f64>,
     order_comm: std::collections::HashMap<i32, f64>,
+}
+
+/// Executions are identified without their revision suffix: TWS re-sends a corrected execution under the same id
+/// with a higher revision (`0000e0d5.6761a3b2.01.01` -> `...01.02`), and it must count once.
+fn exec_key(id: &str) -> String {
+    let parts: Vec<&str> = id.split('.').collect();
+    if parts.len() >= 4 { parts[..parts.len() - 1].join(".") } else { id.to_string() }
 }
 
 impl Account {
@@ -82,34 +92,72 @@ impl Account {
         self.order_comm.insert(oid, total);
     }
 
-    /// Books one execution: buys move the average cost of the symbol, sells realise (price - cost) per share
-    /// on the shares the cost covers. `pos_avg` (TWS's average cost) stands in when the app has seen no buy.
+    /// Commission and fees of one execution (a later report for the same execution replaces the earlier one).
+    fn on_commission(&mut self, exec_id: &str, amount: f64) {
+        let key = exec_key(exec_id);
+        let prev = self.exec_comm.insert(key.clone(), amount).unwrap_or(0.0);
+        self.commissions = self.exec_comm.values().sum();
+        // The commission of a buy belongs to the cost of the shares still held.
+        if let Some((sym, false)) = self.exec_side.get(&key).cloned() {
+            if let Some(b) = self.basis.get_mut(&sym) {
+                if b.0 > 0.0 {
+                    b.2 += amount - prev;
+                }
+            }
+        }
+        if let Some(&oid) = self.exec_order.get(&key) {
+            self.refresh_order_comm(oid);
+        }
+    }
+
+    /// Books one execution of this session: buys move the average cost of the symbol, sells realise
+    /// (price - cost) per share on the shares the cost covers, less the buy commission those shares carried.
+    /// The sell's own commission is taken off when the figure is shown. `pos_avg` (TWS's average cost) stands in
+    /// when the app has seen no buy.
     #[allow(clippy::too_many_arguments)]
     fn on_fill(&mut self, order_id: i32, exec_id: String, symbol: &str, sell: bool, shares: f64, price: f64, pos_avg: f64) {
-        if self.exec_order.contains_key(&exec_id) || !(shares > 0.0) || !price.is_finite() {
+        let key = exec_key(&exec_id);
+        if self.exec_order.contains_key(&key) || !(shares > 0.0) || !price.is_finite() {
             return;
         }
-        self.exec_order.insert(exec_id, order_id);
-        let e = self.basis.entry(symbol.to_string()).or_insert((0.0, 0.0));
+        self.exec_order.insert(key.clone(), order_id);
+        self.exec_side.insert(key.clone(), (symbol.to_string(), sell));
+        let known_comm = self.exec_comm.get(&key).copied().unwrap_or(0.0);
+        let e = self.basis.entry(symbol.to_string()).or_insert((0.0, 0.0, 0.0));
         if !sell {
-            let q = e.0 + shares;
-            e.1 = if q > 0.0 { (e.0.max(0.0) * e.1 + shares * price) / (e.0.max(0.0) + shares) } else { price };
-            e.0 = q;
+            let held = e.0.max(0.0);
+            e.1 = if held + shares > 0.0 { (held * e.1 + shares * price) / (held + shares) } else { price };
+            e.0 = held + shares;
+            e.2 += known_comm;
         } else {
-            let cost = if e.0 > 0.0 { e.1 } else { pos_avg };
+            let (cost, covered, buy_comm) = if e.0 > 0.0 {
+                let cov = shares.min(e.0);
+                let c = e.2 * cov / e.0;
+                e.2 -= c;
+                (e.1, cov, c)
+            } else {
+                (pos_avg, shares, 0.0)
+            };
             if cost > 0.0 {
-                let covered = if e.0 > 0.0 { shares.min(e.0) } else { shares };
-                *self.order_pnl.entry(order_id).or_insert(0.0) += (price - cost) * covered;
+                *self.order_pnl.entry(order_id).or_insert(0.0) += (price - cost) * covered - buy_comm;
             }
-            e.0 -= shares;
+            e.0 = (e.0 - shares).max(0.0);
+            if e.0 < 1e-9 {
+                *e = (0.0, 0.0, 0.0);
+            }
         }
         self.refresh_order_comm(order_id);
+    }
+
+    /// P&L of a sell order, net of every commission: the buy side's share and the order's own.
+    fn net_pnl(&self, order_id: i32) -> Option<f64> {
+        self.order_pnl.get(&order_id).map(|g| g - self.order_comm.get(&order_id).copied().unwrap_or(0.0))
     }
 }
 
 /// The lines to draw for `symbol`: the legs of every bracket still working. The entry line stays (as the
 /// position) while an exit works; a bracket whose entry was cancelled has no lines.
-fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], symbol: &str, position: Option<(f64, f64)>) -> Vec<crate::chart::LiveLine> {
+fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], symbol: &str, position: Option<(f64, f64)>, last: f64) -> Vec<crate::chart::LiveLine> {
     use crate::chart::{LegKind, LiveLine};
     let row = |id: i32| orders.iter().find(|o| o.id == id);
     let open = |id: i32| row(id).is_none_or(|o| o.open);
@@ -124,7 +172,11 @@ fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], 
         if !entry_open && kids.is_empty() {
             continue;
         }
-        let mk = |id, kind, price| LiveLine { id, kind, price, entry: b.entry.1, qty: b.qty, side: b.side, filled: !entry_open };
+        let (avg, dir) = match position.filter(|(q, a)| q.abs() >= 1.0 && *a > 0.0) {
+            Some((q, a)) => (a, q.signum()),
+            None => (0.0, 1.0),
+        };
+        let mk = |id, kind, price| LiveLine { id, kind, price, entry: b.entry.1, qty: b.qty, side: b.side, filled: !entry_open, avg, last, dir };
         v.push(mk(b.entry.0, LegKind::Entry, b.entry.1));
         for (k, l) in kids {
             v.push(mk(l.0, k, l.1));
@@ -134,7 +186,7 @@ fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], 
     // from TWS itself): a line at its average price. It has no order behind it, so it cannot be dragged.
     if let Some((qty, avg)) = position.filter(|(q, a)| q.abs() >= 1.0 && *a > 0.0) {
         if !v.iter().any(|l| l.kind == crate::chart::LegKind::Entry && l.filled) {
-            v.push(LiveLine { id: 0, kind: crate::chart::LegKind::Entry, price: avg, entry: avg, qty: qty.abs(), side: if qty > 0.0 { Side::Buy } else { Side::Sell }, filled: true });
+            v.push(LiveLine { id: 0, kind: crate::chart::LegKind::Entry, price: avg, entry: avg, qty: qty.abs(), side: if qty > 0.0 { Side::Buy } else { Side::Sell }, filled: true, avg, last, dir: qty.signum() });
         }
     }
     v
@@ -153,11 +205,22 @@ struct OrderRow {
     filled: f64,
     avg: Option<f64>,
     open: bool,
+    /// The order this one hangs off (a bracket's target and stop have the entry as parent), 0 for none.
+    parent: i32,
+}
+
+/// A cell of the Orders tab being edited (Qty or Price of a working order).
+struct OrderEdit {
+    id: i32,
+    price: bool,
+    text: String,
+    fresh: bool,
 }
 
 pub struct App {
     layout: Layout,
     saved_layout: Layout,
+    saved_win: Option<WinState>,
     docks: crate::dock::Layouts,
     new_layout_name: String,
     layout_gen: u32, // bumped by "Reset layout" so the panels forget their remembered sizes
@@ -174,6 +237,7 @@ pub struct App {
     note: String, // feedback in the settings screen
     keymap_note: String,
     font_note: String,
+    order_edit: Option<OrderEdit>,
     system_fonts: Option<Vec<(String, String)>>,
     font_filter: [String; 2],
     // live market data
@@ -238,6 +302,51 @@ impl App {
     }
 
     /// A line of a sent order was dropped on a new price: check it still brackets the entry, then move the order.
+    /// Changes a working order from the Orders tab: a new price and/or quantity. A bracket's quantity is
+    /// changed on all of its orders that still work, so the exits keep matching the entry.
+    fn change_order(&mut self, id: i32, price: Option<f64>, qty: Option<f64>) {
+        if self.cfg.paper_only && !self.cfg.is_paper_port() {
+            self.log("ORDER  not changed: paper-only mode is on but the port is not a paper port");
+            return;
+        }
+        if let Some(px) = price.filter(|p| p.is_finite() && *p > 0.0) {
+            if self.brackets.iter().any(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)) {
+                self.modify_leg(id, px);
+            } else {
+                if let Some(o) = self.orders.iter_mut().find(|o| o.id == id) {
+                    o.limit = Some(px);
+                }
+                if let Some(h) = &self.handle {
+                    let _ = h.commands.send(crate::broker::Command::ModifyOrder { id, price: Some(px), qty: None });
+                }
+            }
+        }
+        if let Some(q) = qty.map(f64::round).filter(|q| q.is_finite() && *q >= 1.0) {
+            let filled = self.orders.iter().find(|o| o.id == id).map(|o| o.filled).unwrap_or(0.0);
+            if q <= filled {
+                self.log(&format!("ORDER  #{id} not changed: {} shares already filled", fmt_size(filled)));
+                return;
+            }
+            let mut ids = vec![id];
+            if let Some(b) = self.brackets.iter_mut().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)) {
+                b.qty = q;
+                ids = [Some(b.entry.0), b.target.map(|t| t.0), b.stop.map(|s| s.0)].into_iter().flatten().collect();
+            }
+            for lid in ids {
+                let working = self.orders.iter().find(|o| o.id == lid).is_none_or(|o| o.open);
+                if !working {
+                    continue;
+                }
+                if let Some(o) = self.orders.iter_mut().find(|o| o.id == lid) {
+                    o.qty = q;
+                }
+                if let Some(h) = &self.handle {
+                    let _ = h.commands.send(crate::broker::Command::ModifyOrder { id: lid, price: None, qty: Some(q) });
+                }
+            }
+        }
+    }
+
     fn modify_leg(&mut self, id: i32, px: f64) {
         let Some(b) = self.brackets.iter_mut().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)) else { return };
         let long = b.side == Side::Buy;
@@ -266,7 +375,7 @@ impl App {
             o.limit = Some(px);
         }
         if let Some(h) = &self.handle {
-            let _ = h.commands.send(crate::broker::Command::ModifyOrder { id, price: px });
+            let _ = h.commands.send(crate::broker::Command::ModifyOrder { id, price: Some(px), qty: None });
         }
     }
 
@@ -512,6 +621,7 @@ impl App {
         let layout = Layout::load();
         let mut app = Self {
             saved_layout: layout.clone(),
+            saved_win: WinState::load(),
             layout,
             docks: crate::dock::Layouts::load(),
             new_layout_name: String::new(),
@@ -562,6 +672,7 @@ impl App {
             note: String::new(),
             keymap_note: String::new(),
             font_note,
+            order_edit: None,
             system_fonts: None,
             font_filter: Default::default(),
             market: Market::default(),
@@ -858,6 +969,9 @@ impl App {
                     if qty.abs() < 0.5 {
                         self.positions.remove(&symbol);
                     } else {
+                        if avg_cost > 0.0 {
+                            self.acct.last_avg.insert(symbol.clone(), avg_cost);
+                        }
                         self.positions.insert(symbol, (qty, avg_cost));
                     }
                 }
@@ -870,7 +984,7 @@ impl App {
                     let row = match self.orders.iter().position(|o| o.id == id) {
                         Some(i) => &mut self.orders[i],
                         None => {
-                            self.orders.push(OrderRow { id, time: now, symbol: symbol.clone(), side: String::new(), kind: String::new(), qty: filled + remaining, limit: None, status: String::new(), filled: 0.0, avg: None, open: true });
+                            self.orders.push(OrderRow { id, time: now, symbol: symbol.clone(), side: String::new(), kind: String::new(), qty: filled + remaining, limit: None, status: String::new(), filled: 0.0, avg: None, open: true, parent: 0 });
                             self.orders.last_mut().unwrap()
                         }
                     };
@@ -883,12 +997,12 @@ impl App {
                     row.avg = avg_price.filter(|p| *p > 0.0);
                     row.open = !terminal;
                 }
-                BrokerEvent::OrderInfo { id, symbol, side, qty, limit, kind } => {
+                BrokerEvent::OrderInfo { id, symbol, side, qty, limit, kind, parent } => {
                     let now = crate::burst::now_secs() as u64;
                     let i = match self.orders.iter().position(|o| o.id == id) {
                         Some(i) => i,
                         None => {
-                            self.orders.push(OrderRow { id, time: now, symbol: String::new(), side: String::new(), kind: String::new(), qty, limit: None, status: "Submitted".into(), filled: 0.0, avg: None, open: true });
+                            self.orders.push(OrderRow { id, time: now, symbol: String::new(), side: String::new(), kind: String::new(), qty, limit: None, status: "Submitted".into(), filled: 0.0, avg: None, open: true, parent: 0 });
                             self.orders.len() - 1
                         }
                     };
@@ -896,6 +1010,9 @@ impl App {
                     r.symbol = symbol;
                     r.side = side;
                     r.kind = kind;
+                    if parent != 0 {
+                        r.parent = parent;
+                    }
                     r.qty = qty.max(r.filled);
                     r.limit = limit.filter(|p| *p > 0.0 && *p < 1e12);
                     if self.orders.len() > 200 {
@@ -910,18 +1027,16 @@ impl App {
                 }
                 BrokerEvent::Commission { exec_id, amount } => {
                     if amount.is_finite() && amount < 1e9 {
-                        self.acct.exec_comm.insert(exec_id.clone(), amount);
-                        if let Some(&oid) = self.acct.exec_order.get(&exec_id) {
-                            self.acct.refresh_order_comm(oid);
-                        }
-                    }
-                    if amount.is_finite() && amount < 1e9 && self.acct.seen_execs.insert(exec_id) {
-                        self.acct.commissions += amount;
+                        self.acct.on_commission(&exec_id, amount);
                     }
                 }
-                BrokerEvent::Fill { order_id, exec_id, symbol, sell, shares, price } => {
-                    let pos_avg = self.positions.get(&symbol).map(|p| p.1).unwrap_or(0.0);
-                    self.acct.on_fill(order_id, exec_id, &symbol, sell, shares, price, pos_avg);
+                BrokerEvent::Fill { order_id, exec_id, symbol, sell, shares, price, replay } => {
+                    // Executions replayed at connect are only for the commission total: their order numbers can
+                    // belong to orders of an earlier run, so they are not booked against today's orders.
+                    if !replay {
+                        let pos_avg = self.positions.get(&symbol).map(|p| p.1).filter(|a| *a > 0.0).or_else(|| self.acct.last_avg.get(&symbol).copied()).unwrap_or(0.0);
+                        self.acct.on_fill(order_id, exec_id, &symbol, sell, shares, price, pos_avg);
+                    }
                 }
                 BrokerEvent::ExchQuote { .. } | BrokerEvent::Bars { .. } | BrokerEvent::Trade { .. } | BrokerEvent::Quote { .. } | BrokerEvent::Depth { .. } => {}
             }
@@ -977,6 +1092,30 @@ impl App {
         }
     }
 
+    /// Remembers the window size, position and maximised state once a move or resize has settled.
+    fn persist_window(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let Some(now) = ctx.input(|i| {
+            let v = i.viewport();
+            let inner = v.inner_rect?;
+            let maximized = v.maximized.unwrap_or(false);
+            let pos = v.outer_rect.map(|r| r.min);
+            // A maximised window keeps the size and spot it had before, so un-maximising gives a sensible window.
+            Some(match (maximized, &self.saved_win) {
+                (true, Some(prev)) => WinState { maximized: true, ..prev.clone() },
+                _ => WinState { w: inner.width().round(), h: inner.height().round(), x: pos.map(|p| p.x.round()), y: pos.map(|p| p.y.round()), maximized },
+            })
+        }) else {
+            return;
+        };
+        if self.saved_win.as_ref() != Some(&now) {
+            now.save();
+            self.saved_win = Some(now);
+        }
+    }
+
     fn frame_ctx(&self, live: bool, symbol: String) -> FrameCtx {
         let note = if !live {
             "demo".to_string()
@@ -1016,7 +1155,7 @@ impl App {
             order_env,
             trade_env,
             tape_data: if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None },
-            live_lines: live_lines_for(&self.brackets, &self.orders, &symbol, self.positions.get(&symbol).copied()),
+            live_lines: live_lines_for(&self.brackets, &self.orders, &symbol, self.positions.get(&symbol).copied(), self.market.last.unwrap_or(0.0)),
             symbol,
         }
     }
@@ -1071,6 +1210,33 @@ impl App {
     }
 }
 
+/// Window size, position and maximised state, kept between runs.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+pub struct WinState {
+    pub w: f32,
+    pub h: f32,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub maximized: bool,
+}
+
+impl WinState {
+    fn path() -> Option<std::path::PathBuf> {
+        crate::ecchart::store_dir().map(|d| d.join("window.json"))
+    }
+
+    pub fn load() -> Option<Self> {
+        let w: Self = serde_json::from_str(&std::fs::read_to_string(Self::path()?).ok()?).ok()?;
+        (w.w >= 400.0 && w.h >= 300.0 && w.w < 10000.0 && w.h < 10000.0).then_some(w)
+    }
+
+    fn save(&self) {
+        if let Ok(s) = serde_json::to_string(self) {
+            crate::ecchart::write_file(Self::path(), &s);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
@@ -1083,6 +1249,7 @@ impl eframe::App for App {
         self.handle_chart_keys(ctx, &sym);
         self.handle_keymaps(ctx);
         self.persist_layout(ctx);
+        self.persist_window(ctx);
         egui::Panel::top("banner")
             .exact_size(64.0)
             .show_separator_line(false)
@@ -1437,7 +1604,7 @@ impl App {
             kv(ui, "REALIZED", &s, c);
             let (s, c) = money(self.acct.unrealized);
             kv(ui, "UNREALIZED", &s, c);
-            if self.acct.seen_execs.is_empty() {
+            if self.acct.exec_comm.is_empty() {
                 kv(ui, "COMMISSIONS", "$0.00", MUTED);
             } else {
                 kv(ui, "COMMISSIONS", &format!("-${:.2}", self.acct.commissions), AMBER);
@@ -2043,6 +2210,197 @@ impl App {
         });
     }
 
+    /// The Orders tab. Brackets are grouped as TWS does: the entry, with its target and stop under it.
+    /// A red X cancels a working order; a double-click on a working order's Qty or Price edits it.
+    fn orders_table(&mut self, ui: &mut Ui) {
+        struct Disp {
+            id: i32,
+            open: bool,
+            child: bool,
+            cells: [(String, Color32); 10],
+            can_price: bool,
+            qty: f64,
+            price: Option<f64>,
+        }
+        let mut widths = self.layout.orders_cols;
+        table_header(ui, "orders", &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "FILLED", "P&L", "COMM", "STATUS"], &mut widths);
+        self.layout.orders_cols = widths;
+        // Newest first; a bracket's other orders follow their entry, indented.
+        let ids: std::collections::HashSet<i32> = self.orders.iter().map(|o| o.id).collect();
+        let mut order: Vec<(usize, bool)> = Vec::new();
+        for i in (0..self.orders.len()).rev() {
+            let o = &self.orders[i];
+            if o.parent != 0 && ids.contains(&o.parent) {
+                continue;
+            }
+            order.push((i, false));
+            for k in 0..self.orders.len() {
+                if self.orders[k].parent == o.id && o.id != 0 {
+                    order.push((k, true));
+                }
+            }
+        }
+        let rows: Vec<Disp> = order
+            .iter()
+            .map(|&(i, child)| {
+                let o = &self.orders[i];
+                let side_c = if o.side == "BUY" { GREEN } else if o.side == "SELL" { RED } else { TEXT };
+                let stat_c = match o.status.as_str() {
+                    "Filled" => GREEN,
+                    "Cancelled" | "ApiCancelled" | "Inactive" | "Rejected" => RED,
+                    _ => AMBER,
+                };
+                let price = match (o.limit, o.avg) {
+                    (Some(l), _) => fmt_price(l),
+                    (None, Some(a)) => fmt_price(a),
+                    _ => "-".into(),
+                };
+                let filled = if o.filled > 0.0 {
+                    match o.avg {
+                        Some(a) => format!("{} @ {}", fmt_size(o.filled), fmt_price(a)),
+                        None => fmt_size(o.filled),
+                    }
+                } else {
+                    "-".into()
+                };
+                // P&L only for a sell: the gain or loss on the shares it sold, against the average cost.
+                let pnl = match (o.side.as_str(), self.acct.net_pnl(o.id)) {
+                    ("SELL", Some(v)) => (format!("{}${:.2}", if v < 0.0 { "-" } else { "+" }, v.abs()), if v > 0.005 { GREEN } else if v < -0.005 { RED } else { TEXT }),
+                    _ => ("-".to_string(), MUTED),
+                };
+                let comm = match self.acct.order_comm.get(&o.id) {
+                    Some(c) if *c > 0.0 => (format!("${c:.2}"), AMBER),
+                    _ => ("-".to_string(), MUTED),
+                };
+                Disp {
+                    id: o.id,
+                    open: o.open,
+                    child,
+                    can_price: o.limit.is_some(),
+                    qty: o.qty,
+                    price: o.limit,
+                    cells: [
+                        (crate::timefmt::et_hms(o.time), MUTED),
+                        (o.symbol.clone(), TEXT),
+                        (o.side.clone(), side_c),
+                        (o.kind.clone(), TEXT),
+                        (fmt_size(o.qty), TEXT),
+                        (price, TEXT),
+                        (filled, TEXT),
+                        pnl,
+                        comm,
+                        (o.status.clone(), stat_c),
+                    ],
+                }
+            })
+            .collect();
+        let mut cancel: Option<i32> = None;
+        let mut commit: Option<(i32, bool, String)> = None;
+        let font = mono(14.0);
+        let rh = dh(24.0);
+        let ctx = ui.ctx().clone();
+        let edit = &mut self.order_edit;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if rows.is_empty() {
+                ui.label(RichText::new("No orders yet. Orders you place from this app, or in TWS, appear here.").font(font.clone()).color(MUTED));
+            }
+            for d in &rows {
+                let (rect, row_r) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(widths.iter().sum::<f32>() + 40.0), rh), Sense::hover());
+                let pt = ui.painter_at(rect);
+                if row_r.hovered() {
+                    pt.rect_filled(rect, CornerRadius::same(3), Color32::from_white_alpha(8));
+                }
+                let mut x = rect.min.x;
+                for (c, (text, col)) in d.cells.iter().enumerate() {
+                    let cell = Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(widths[c], rect.height()));
+                    let indent = if c == 0 && d.child { 14.0 } else { 0.0 };
+                    let col = if d.child && c < 2 { MUTED } else { *col };
+                    let editing = edit.as_ref().is_some_and(|e| e.id == d.id && ((c == 5 && e.price) || (c == 4 && !e.price)));
+                    if editing {
+                        let e = edit.as_mut().unwrap();
+                        let te = egui::TextEdit::singleline(&mut e.text).font(font.clone()).desired_width(cell.width()).margin(Margin::symmetric(2, 0));
+                        let id = ui.id().with(("orderedit_text", e.id, e.price));
+                        let mut out = ui.scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| te.id(id).show(ui)).inner;
+                        let resp = out.response.clone();
+                        if e.fresh {
+                            resp.request_focus();
+                            // The whole number is selected, so typing replaces it.
+                            let n = e.text.chars().count();
+                            out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                            out.state.store(&ctx, id);
+                            e.fresh = false;
+                        }
+                        if resp.lost_focus() {
+                            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                commit = Some((e.id, e.price, e.text.clone()));
+                            }
+                            *edit = None;
+                        }
+                    } else {
+                        pt.with_clip_rect(cell).text(Pos2::new(x + indent, rect.center().y), Align2::LEFT_CENTER, text, font.clone(), col);
+                        let editable = d.open && ((c == 4) || (c == 5 && d.can_price));
+                        if editable {
+                            let r = ui.interact(cell, ui.id().with(("orderedit", d.id, c)), Sense::click());
+                            if r.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                                pt.rect_stroke(cell.shrink2(Vec2::new(0.0, 3.0)), CornerRadius::same(3), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                            }
+                            r.clone().on_hover_text("Double-click to edit");
+                            if r.double_clicked() {
+                                let text = if c == 5 { d.price.map(|p| format!("{p}")).unwrap_or_default() } else { format!("{}", d.qty) };
+                                *edit = Some(OrderEdit { id: d.id, price: c == 5, text, fresh: true });
+                            }
+                        }
+                    }
+                    // Hierarchy: a small elbow in front of an order that belongs to the one above.
+                    if c == 0 && d.child {
+                        let (ex, ey) = (cell.min.x + 5.0, rect.center().y);
+                        pt.line_segment([Pos2::new(ex, rect.min.y), Pos2::new(ex, ey)], Stroke::new(1.0, MUTED));
+                        pt.line_segment([Pos2::new(ex, ey), Pos2::new(ex + 6.0, ey)], Stroke::new(1.0, MUTED));
+                    }
+                    // The red X that cancels a working order sits at the right end of the SIDE column.
+                    if c == 2 && d.open {
+                        let xr = Rect::from_center_size(Pos2::new(cell.max.x - 9.0, rect.center().y), Vec2::splat(16.0));
+                        let r = ui.interact(xr, ui.id().with(("ordercancel", d.id)), Sense::click());
+                        let hot = r.hovered();
+                        if hot {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            pt.rect_filled(xr, CornerRadius::same(3), RED.gamma_multiply(0.25));
+                        }
+                        let k = 4.0;
+                        let c0 = xr.center();
+                        let st = Stroke::new(if hot { 2.2 } else { 1.8 }, RED);
+                        pt.line_segment([c0 + Vec2::new(-k, -k), c0 + Vec2::new(k, k)], st);
+                        pt.line_segment([c0 + Vec2::new(-k, k), c0 + Vec2::new(k, -k)], st);
+                        r.on_hover_text("Cancel this order");
+                        if ui.interact(xr, ui.id().with(("ordercancel", d.id)), Sense::click()).clicked() {
+                            cancel = Some(d.id);
+                        }
+                    }
+                    x += widths[c] + 4.0;
+                }
+            }
+        });
+        if let Some(id) = cancel {
+            if let Some(h) = &self.handle {
+                let _ = h.commands.send(crate::broker::Command::CancelOrder(id));
+            }
+        }
+        if let Some((id, price, text)) = commit {
+            match text.trim().replace(',', ".").parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 => {
+                    if price {
+                        let v = if v >= 1.0 { (v * 100.0).round() / 100.0 } else { (v * 10000.0).round() / 10000.0 };
+                        self.change_order(id, Some(v), None);
+                    } else {
+                        self.change_order(id, None, Some(v));
+                    }
+                }
+                _ => self.log(&format!("ORDER  #{id} not changed: '{}' is not a valid number", text.trim())),
+            }
+        }
+    }
+
     fn bottom_tabs(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, BottomTab::Orders, "Orders");
@@ -2071,68 +2429,7 @@ impl App {
                     }
                 });
             }
-            BottomTab::Orders => {
-                let mut widths = self.layout.orders_cols;
-                let mut cancel: Option<String> = None;
-                table_header(ui, "orders", &["TIME", "SYMBOL", "SIDE", "TYPE", "QTY", "PRICE", "FILLED", "P&L", "COMM", "STATUS"], &mut widths);
-                self.layout.orders_cols = widths;
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    if self.orders.is_empty() {
-                        ui.label(RichText::new("No orders yet. Orders you place from this app, or in TWS, appear here.").font(font.clone()).color(MUTED));
-                    }
-                    for o in self.orders.iter().rev() {
-                        let side_c = if o.side == "BUY" { GREEN } else if o.side == "SELL" { RED } else { TEXT };
-                        let stat_c = match o.status.as_str() {
-                            "Filled" => GREEN,
-                            "Cancelled" | "ApiCancelled" | "Inactive" | "Rejected" => RED,
-                            _ => AMBER,
-                        };
-                        let price = match (o.limit, o.avg) {
-                            (Some(l), _) => fmt_price(l),
-                            (None, Some(a)) => fmt_price(a),
-                            _ => "-".into(),
-                        };
-                        let filled = if o.filled > 0.0 {
-                            match o.avg {
-                                Some(a) => format!("{} @ {}", fmt_size(o.filled), fmt_price(a)),
-                                None => fmt_size(o.filled),
-                            }
-                        } else {
-                            "-".into()
-                        };
-                        // P&L only for a sell: the gain or loss on the shares it sold, against the average cost.
-                        let pnl = match (o.side.as_str(), self.acct.order_pnl.get(&o.id)) {
-                            ("SELL", Some(v)) => (format!("{}${:.2}", if *v < 0.0 { "-" } else { "+" }, v.abs()), if *v > 0.005 { GREEN } else if *v < -0.005 { RED } else { TEXT }),
-                            _ => ("-".to_string(), MUTED),
-                        };
-                        let comm = match self.acct.order_comm.get(&o.id) {
-                            Some(c) if *c > 0.0 => (format!("${c:.2}"), AMBER),
-                            _ => ("-".to_string(), MUTED),
-                        };
-                        let cells = [
-                            (crate::timefmt::et_hms(o.time), MUTED),
-                            (o.symbol.clone(), TEXT),
-                            (o.side.clone(), side_c),
-                            (o.kind.clone(), TEXT),
-                            (fmt_size(o.qty), TEXT),
-                            (price, TEXT),
-                            (filled, TEXT),
-                            pnl,
-                            comm,
-                            (o.status.clone(), stat_c),
-                        ];
-                        let c = grid_row(ui, &widths, &cells, 14.0, if o.open { Some("Cancel") } else { None });
-                        if c {
-                            cancel = Some(o.symbol.clone());
-                        }
-                    }
-                });
-                if let Some(sym) = cancel {
-                    if let Some(h) = &self.handle {
-                        let _ = h.commands.send(crate::broker::Command::CancelOrders(sym));
-                    }
-                }
-            }
+            BottomTab::Orders => self.orders_table(ui),
             BottomTab::Positions => {
                 let mut widths = self.layout.pos_cols;
                 let mut rows: Vec<(String, f64, f64, f64)> = self
@@ -3052,7 +3349,7 @@ fn tape(ui: &mut Ui, live: Option<&[(f64, f64, TapeSide)]>, demo_tape: &[(f64, u
 
 #[cfg(test)]
 mod ledger_tests {
-    use super::Account;
+    use super::{exec_key, Account};
 
     #[test]
     fn sell_pnl_commission_and_dedupe() {
@@ -3064,11 +3361,49 @@ mod ledger_tests {
         assert!(!a.order_pnl.contains_key(&1), "buys carry no P&L");
         a.on_fill(3, "e3".into(), "ABCD", true, 150.0, 5.40, 0.0); // same execution again: ignored
         assert!((a.order_pnl[&3] - 45.0).abs() < 1e-9);
-        a.exec_comm.insert("e3".into(), 0.75);
-        a.refresh_order_comm(3);
+        a.on_commission("e3", 0.75);
         assert_eq!(a.order_comm[&3], 0.75);
         // a sell with no buy seen uses TWS's average cost
         a.on_fill(4, "e4".into(), "WXYZ", true, 10.0, 2.0, 1.5);
         assert!((a.order_pnl[&4] - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pnl_is_net_of_both_commissions() {
+        // The TWS example: bought 642 at 139.93, sold 642 at 139.90; commissions 3.21 and 3.94 + 1.12.
+        let mut a = Account::default();
+        a.on_fill(10, "0000e0d5.6761a3b2.01.01".into(), "NVDA", false, 642.0, 139.93, 0.0);
+        a.on_commission("0000e0d5.6761a3b2.01.01", 3.21);
+        a.on_fill(12, "0000e0d5.6761a3b3.01.01".into(), "NVDA", true, 600.0, 139.90, 0.0);
+        a.on_fill(12, "0000e0d5.6761a3b4.01.01".into(), "NVDA", true, 42.0, 139.90, 0.0);
+        a.on_commission("0000e0d5.6761a3b3.01.01", 3.94);
+        a.on_commission("0000e0d5.6761a3b4.01.01", 1.12);
+        let gross = 642.0 * (139.90 - 139.93);
+        assert!((a.net_pnl(12).unwrap() - (gross - 3.21 - 3.94 - 1.12)).abs() < 1e-6, "{:?}", a.net_pnl(12));
+        assert!((a.order_comm[&12] - 5.06).abs() < 1e-9);
+        assert!((a.commissions - 8.27).abs() < 1e-9);
+    }
+
+    #[test]
+    fn winner_pays_the_commissions_too() {
+        let mut a = Account::default();
+        a.on_fill(1, "b1".into(), "SEED", false, 999.0, 1.03, 0.0);
+        a.on_commission("b1", 5.0);
+        a.on_fill(2, "s1".into(), "SEED", true, 999.0, 1.05, 0.0);
+        a.on_commission("s1", 5.02);
+        assert!((a.net_pnl(2).unwrap() - (0.02 * 999.0 - 5.0 - 5.02)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_corrected_execution_counts_once() {
+        assert_eq!(exec_key("0000e0d5.6761a3b2.01.02"), "0000e0d5.6761a3b2.01");
+        assert_eq!(exec_key("sim12"), "sim12");
+        let mut a = Account::default();
+        a.on_fill(1, "0000e0d5.6761a3b2.01.01".into(), "ABCD", false, 100.0, 5.0, 0.0);
+        a.on_commission("0000e0d5.6761a3b2.01.01", 1.0);
+        a.on_commission("0000e0d5.6761a3b2.01.02", 1.5); // the corrected report replaces the first
+        a.on_fill(1, "0000e0d5.6761a3b2.01.02".into(), "ABCD", false, 100.0, 5.0, 0.0);
+        assert!((a.commissions - 1.5).abs() < 1e-9);
+        assert_eq!(a.basis["ABCD"].0, 100.0);
     }
 }
