@@ -15,6 +15,50 @@ pub struct Trade {
     pub shares: f64,
     pub price: f64,
     pub exchange: String,
+    /// What the fills of one order share (TWS's permanent order id, else the order id); empty for a lone fill.
+    pub group: String,
+}
+
+/// The fills of one order, shown as one line that opens into them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TradeGroup {
+    pub symbol: String,
+    pub sell: bool,
+    pub shares: f64,
+    /// Average price of the fills.
+    pub price: f64,
+    /// Time of the latest fill.
+    pub time: u64,
+    /// Indices into the trades, newest fill first.
+    pub fills: Vec<usize>,
+    /// Exchanges of the fills, in order of first appearance.
+    pub exchanges: Vec<String>,
+    pub key: String,
+}
+
+/// Fills of the same order (same group, symbol and side) in one entry, newest group first; a fill with no group
+/// stands alone.
+pub fn group_trades(trades: &[Trade]) -> Vec<TradeGroup> {
+    let mut order: Vec<usize> = (0..trades.len()).collect();
+    order.sort_by(|&a, &b| trades[b].time.cmp(&trades[a].time).then_with(|| trades[b].key.cmp(&trades[a].key)));
+    let mut out: Vec<TradeGroup> = Vec::new();
+    let mut at: HashMap<(String, String, bool), usize> = HashMap::new();
+    for i in order {
+        let t = &trades[i];
+        let gk = if t.group.is_empty() { t.key.clone() } else { t.group.clone() };
+        let slot = *at.entry((gk.clone(), t.symbol.clone(), t.sell)).or_insert_with(|| {
+            out.push(TradeGroup { symbol: t.symbol.clone(), sell: t.sell, shares: 0.0, price: 0.0, time: t.time, fills: vec![], exchanges: vec![], key: gk });
+            out.len() - 1
+        });
+        let g = &mut out[slot];
+        g.price = (g.price * g.shares + t.price * t.shares) / (g.shares + t.shares);
+        g.shares += t.shares;
+        g.fills.push(i);
+        if !g.exchanges.contains(&t.exchange) {
+            g.exchanges.push(t.exchange.clone());
+        }
+    }
+    out
 }
 
 /// Everything traded in one symbol today.
@@ -125,7 +169,7 @@ mod tests {
     }
 
     fn t(key: &str, sell: bool, shares: f64, price: f64) -> Trade {
-        Trade { key: key.into(), time: 0, symbol: "ABCD".into(), sell, shares, price, exchange: "ARCA".into() }
+        Trade { key: key.into(), time: 0, symbol: "ABCD".into(), sell, shares, price, exchange: "ARCA".into(), group: String::new() }
     }
 
     #[test]
@@ -166,5 +210,24 @@ mod tests {
         let o = vec![f(1, false, 40.0), f(2, false, 10.0), f(3, true, 45.0)];
         let l = open_lots(&o, -1.0);
         assert!((l[&2] - 5.0).abs() < 1e-9 && l.len() == 1);
+    }
+
+    #[test]
+    fn fills_of_one_order_are_grouped() {
+        let mk = |key: &str, time: u64, group: &str, shares: f64, price: f64, ex: &str| Trade { time, group: group.into(), exchange: ex.into(), ..t(key, true, shares, price) };
+        let trades = vec![mk("a", 10, "p1", 20.0, 0.10, "ARCA"), mk("b", 12, "p1", 30.0, 0.20, "DRCTEDGE"), mk("c", 11, "p2", 5.0, 1.0, "ARCA"), mk("d", 9, "", 7.0, 2.0, "BYX"), mk("e", 8, "p1", 50.0, 0.10, "ARCA")];
+        let g = group_trades(&trades);
+        assert_eq!(g.len(), 3);
+        // newest group first: p1 (latest fill 12), then p2 (11), then the lone fill (9)
+        assert_eq!(g[0].fills, vec![1, 0, 4]);
+        assert!((g[0].shares - 100.0).abs() < 1e-9 && (g[0].price - (2.0 + 6.0 + 5.0) / 100.0).abs() < 1e-9);
+        assert_eq!(g[0].time, 12);
+        assert_eq!(g[0].exchanges, vec!["DRCTEDGE", "ARCA"]);
+        assert_eq!(g[1].fills, vec![2]);
+        assert_eq!(g[2].fills, vec![3]);
+        // a buy and a sell of the same order id are not one group
+        let mut b = mk("f", 13, "p1", 1.0, 1.0, "ARCA");
+        b.sell = false;
+        assert_eq!(group_trades(&[trades[0].clone(), b]).len(), 2);
     }
 }

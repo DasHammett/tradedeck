@@ -38,7 +38,7 @@ pub const DEFAULT_TFS: [crate::market::Tf; 4] = [crate::market::Tf::M1, crate::m
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { scanner_w: 560.0, scan_cols: [24.0, 62.0, 58.0, 62.0, 52.0, 38.0, 100.0, 66.0], bottom_h: 190.0, top_frac: 0.36, top_cols: [48.0, 26.0, 26.0], mid_cols: [48.0, 38.0, 14.0], chart_tfs: DEFAULT_TFS, book_cols: [96.0, 70.0, 110.0, 130.0, 100.0, 100.0, 30.0], trades_cols: [88.0, 64.0, 64.0, 80.0, 80.0, 84.0, 96.0, 110.0], summary_cols: [70.0, 78.0, 78.0, 100.0, 80.0, 80.0, 92.0, 90.0], burst_cols: [44.0, 70.0, 62.0, 66.0, 56.0], depth_cols: [0.32, 0.28, 0.40], tape_cols: [0.5] }
+        Self { scanner_w: 560.0, scan_cols: [24.0, 62.0, 58.0, 62.0, 52.0, 38.0, 100.0, 66.0], bottom_h: 190.0, top_frac: 0.36, top_cols: [48.0, 26.0, 26.0], mid_cols: [48.0, 38.0, 14.0], chart_tfs: DEFAULT_TFS, book_cols: [96.0, 70.0, 110.0, 130.0, 100.0, 100.0, 30.0], trades_cols: [108.0, 64.0, 64.0, 80.0, 80.0, 84.0, 96.0, 110.0], summary_cols: [70.0, 78.0, 78.0, 100.0, 80.0, 80.0, 92.0, 90.0], burst_cols: [44.0, 70.0, 62.0, 66.0, 56.0], depth_cols: [0.32, 0.28, 0.40], tape_cols: [0.5] }
     }
 }
 
@@ -93,6 +93,8 @@ impl Layout {
         if self.trades_cols.iter().any(|v| !v.is_finite() || *v < 10.0 || *v > 800.0) {
             self.trades_cols = d.trades_cols;
         }
+        // room for the + box and the time
+        self.trades_cols[0] = self.trades_cols[0].max(108.0);
         if self.summary_cols.iter().any(|v| !v.is_finite() || *v < 10.0 || *v > 800.0) {
             self.summary_cols = d.summary_cols;
         }

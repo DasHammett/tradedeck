@@ -296,6 +296,8 @@ pub struct App {
     enrich_watched: Vec<String>,
     /// Every execution of the day, as TWS reported it.
     trades: Vec<crate::ledger::Trade>,
+    /// Trades-tab groups that are opened into their fills.
+    trades_open: std::collections::HashSet<String>,
     /// A symbol clicked in a table, loaded after the table is drawn.
     pending_goto: Option<String>,
     news_feed: Option<crate::news::Feed>,
@@ -700,6 +702,7 @@ impl App {
             enrich_contact: None,
             enrich_watched: vec![],
             trades: Vec::new(),
+            trades_open: Default::default(),
             pending_goto: None,
             news_feed: None,
             news_rx: None,
@@ -1122,11 +1125,12 @@ impl App {
                         self.acct.on_commission(&exec_id, amount, realized);
                     }
                 }
-                BrokerEvent::Fill { order_id, exec_id, symbol, sell, shares, price, exchange, time, replay } => {
+                BrokerEvent::Fill { order_id, exec_id, symbol, sell, shares, price, exchange, time, perm_id, replay } => {
                     // Every execution of the day is a trade. Those replayed at connect are not booked against
                     // orders: their order numbers can belong to orders of an earlier run.
                     let key = exec_key(&exec_id);
-                    let t = crate::ledger::Trade { key: key.clone(), time, symbol, sell, shares, price, exchange };
+                    let group = if perm_id != 0 { format!("p{perm_id}") } else if order_id != 0 { format!("o{order_id}") } else { String::new() };
+                    let t = crate::ledger::Trade { key: key.clone(), time, symbol, sell, shares, price, exchange, group };
                     match self.trades.iter_mut().find(|x| x.key == key) {
                         Some(x) => *x = t,
                         None => self.trades.push(t),
@@ -2568,47 +2572,96 @@ impl App {
     }
 
 
-    /// Every execution of the day, newest first.
+    /// Every execution of the day, newest first. The fills of one order are a single line with a + in front, which
+    /// opens into them (as in TWS): total quantity, average price, the latest time, the exchanges, the summed
+    /// commissions and realized P&L.
     fn trades_table(&mut self, ui: &mut Ui) {
         let mut widths = self.layout.trades_cols;
         table_header(ui, "trades", &["TIME", "SYMBOL", "ACTION", "QTY", "PRICE", "EXCHANGE", "COMMISSION", "REALIZED P&L"], &mut widths);
         self.layout.trades_cols = widths;
-        let mut order: Vec<&crate::ledger::Trade> = self.trades.iter().collect();
-        order.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.key.cmp(&a.key)));
-        let rows: Vec<[(String, Color32); 8]> = order
-            .iter()
-            .map(|t| {
-                let comm = match self.acct.exec_comm.get(&t.key) {
-                    Some(c) if *c > 0.0 => (format!("${c:.2}"), AMBER),
-                    _ => ("-".to_string(), MUTED),
-                };
+        let money = |v: f64| (format!("{}${:.2}", if v < 0.0 { "-" } else { "+" }, v.abs()), if v > 0.005 { GREEN } else if v < -0.005 { RED } else { TEXT });
+        let comm_cell = |c: Option<f64>| match c {
+            Some(c) if c > 0.0 => (format!("${c:.2}"), AMBER),
+            _ => ("-".to_string(), MUTED),
+        };
+        // (cells, group key if this line opens, is a fill inside a group)
+        let mut rows: Vec<([(String, Color32); 8], Option<(String, bool)>, bool)> = Vec::new();
+        for g in crate::ledger::group_trades(&self.trades) {
+            let fills: Vec<&crate::ledger::Trade> = g.fills.iter().map(|&i| &self.trades[i]).collect();
+            let fill_row = |t: &crate::ledger::Trade, nested: bool| {
                 let pnl = match (t.sell, self.acct.exec_pnl.get(&t.key)) {
-                    (true, Some(v)) => (format!("{}${:.2}", if *v < 0.0 { "-" } else { "+" }, v.abs()), if *v > 0.005 { GREEN } else if *v < -0.005 { RED } else { TEXT }),
+                    (true, Some(v)) => money(*v),
                     _ => ("-".to_string(), MUTED),
                 };
                 [
-                    (crate::timefmt::et_hms(t.time), MUTED),
-                    (t.symbol.clone(), TEXT),
+                    (format!("  {}", crate::timefmt::et_hms(t.time)), MUTED),
+                    (t.symbol.clone(), if nested { MUTED } else { TEXT }),
                     (if t.sell { "SELL" } else { "BUY" }.to_string(), if t.sell { RED } else { GREEN }),
                     (fmt_size(t.shares), TEXT),
                     (fmt_price3(t.price), TEXT),
                     (t.exchange.clone(), MUTED),
-                    comm,
+                    comm_cell(self.acct.exec_comm.get(&t.key).copied()),
                     pnl,
                 ]
-            })
-            .collect();
+            };
+            if fills.len() == 1 {
+                rows.push((fill_row(fills[0], false), None, false));
+                continue;
+            }
+            let comm: f64 = fills.iter().map(|t| self.acct.exec_comm.get(&t.key).copied().unwrap_or(0.0)).sum();
+            let pnls: Vec<f64> = fills.iter().filter(|t| t.sell).filter_map(|t| self.acct.exec_pnl.get(&t.key).copied()).collect();
+            let exch = if g.exchanges.len() > 1 { format!("{} + {}", g.exchanges[0], g.exchanges.len() - 1) } else { g.exchanges[0].clone() };
+            let head = [
+                (format!("  {}", crate::timefmt::et_hms(g.time)), MUTED),
+                (g.symbol.clone(), TEXT),
+                (if g.sell { "SELL" } else { "BUY" }.to_string(), if g.sell { RED } else { GREEN }),
+                (fmt_size(g.shares), TEXT),
+                (fmt_price3(g.price), TEXT),
+                (exch, MUTED),
+                comm_cell(Some(comm)),
+                if pnls.is_empty() { ("-".to_string(), MUTED) } else { money(pnls.iter().sum()) },
+            ];
+            let open = self.trades_open.contains(&g.key);
+            rows.push((head, Some((g.key.clone(), open)), false));
+            if open {
+                for t in fills {
+                    rows.push((fill_row(t, true), None, true));
+                }
+            }
+        }
         let mut goto: Option<String> = None;
+        let mut toggle: Option<String> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if rows.is_empty() {
                 ui.label(RichText::new("No trades yet today.").font(mono(14.0)).color(MUTED));
             }
-            for cells in &rows {
+            for (cells, group, _nested) in &rows {
+                let top = ui.cursor().min;
                 if grid_row(ui, &widths, cells, 14.0, None, Some(1)).1 {
                     goto = Some(cells[1].0.clone());
                 }
+                if let Some((key, open)) = group {
+                    // The + / - box in front of the time.
+                    let r = Rect::from_min_size(top + Vec2::new(1.0, 3.0), Vec2::splat(13.0));
+                    let resp = ui.interact(r.expand(2.0), ui.id().with(("tradegroup", key)), Sense::click());
+                    let c = if resp.hovered() { TEXT } else { MUTED };
+                    let p = ui.painter();
+                    p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, c), StrokeKind::Inside);
+                    p.line_segment([r.center() - Vec2::new(3.0, 0.0), r.center() + Vec2::new(3.0, 0.0)], Stroke::new(1.2, c));
+                    if !*open {
+                        p.line_segment([r.center() - Vec2::new(0.0, 3.0), r.center() + Vec2::new(0.0, 3.0)], Stroke::new(1.2, c));
+                    }
+                    if resp.on_hover_text(if *open { "Hide the fills" } else { "Show the fills of this order" }).clicked() {
+                        toggle = Some(key.clone());
+                    }
+                }
             }
         });
+        if let Some(k) = toggle {
+            if !self.trades_open.remove(&k) {
+                self.trades_open.insert(k);
+            }
+        }
         if let Some(sym) = goto {
             self.select_symbol(sym);
         }
