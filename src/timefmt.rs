@@ -54,6 +54,24 @@ pub fn et_offset(t: u64) -> i64 {
     if t >= start && t < end { -4 * 3600 } else { -5 * 3600 }
 }
 
+/// Unix time of a wall clock (given as seconds since the epoch of the same digits read as UTC) in a US zone as TWS
+/// names it ("US/Eastern", "America/Chicago", "EST5EDT", ...); `None` for a zone this does not know.
+pub fn wall_to_unix(wall: i64, zone: &str) -> Option<u64> {
+    let z = zone.trim().to_ascii_lowercase();
+    // hours from Eastern
+    let k: i64 = match z.as_str() {
+        "utc" | "gmt" | "z" => return u64::try_from(wall).ok(),
+        "us/eastern" | "america/new_york" | "est" | "edt" | "est5edt" | "et" => 0,
+        "us/central" | "america/chicago" | "cst" | "cdt" | "cst6cdt" | "ct" => -1,
+        "us/mountain" | "america/denver" | "mst" | "mdt" | "mst7mdt" | "mt" => -2,
+        "us/pacific" | "america/los_angeles" | "pst" | "pdt" | "pst8pdt" | "pt" => -3,
+        _ => return None,
+    };
+    let guess = u64::try_from(wall + 5 * 3600 - k * 3600).ok()?;
+    let off = et_offset(guess) + k * 3600;
+    u64::try_from(wall - off).ok()
+}
+
 /// Seconds since the epoch, shifted so that the UTC fields of the result are the Eastern wall clock.
 pub fn et_wall(t: u64) -> i64 {
     t as i64 + et_offset(t)
@@ -116,5 +134,16 @@ mod tests {
         assert_eq!(et_offset(1_772_953_200), -4 * 3600); // 07:00:00 UTC
         assert_eq!(et_offset(1_793_512_799), -4 * 3600); // 2026-11-01 05:59:59 UTC
         assert_eq!(et_offset(1_793_512_800), -5 * 3600);
+    }
+
+    #[test]
+    fn tws_wall_clocks() {
+        // 2026-11-10 20:17:28 US/Central = 2026-11-11 02:17:28 UTC (standard time)
+        let wall = days_from_civil(2026, 11, 10) * 86_400 + 20 * 3600 + 17 * 60 + 28;
+        assert_eq!(wall_to_unix(wall, "US/Central"), Some((days_from_civil(2026, 11, 11) * 86_400 + 2 * 3600 + 17 * 60 + 28) as u64));
+        // summer: 2026-07-01 09:30:00 US/Eastern = 13:30 UTC
+        let wall = days_from_civil(2026, 7, 1) * 86_400 + 9 * 3600 + 30 * 60;
+        assert_eq!(wall_to_unix(wall, "US/Eastern"), Some((days_from_civil(2026, 7, 1) * 86_400 + 13 * 3600 + 30 * 60) as u64));
+        assert_eq!(wall_to_unix(wall, "Asia/Tokyo"), None);
     }
 }

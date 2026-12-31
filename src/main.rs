@@ -15,6 +15,7 @@ mod intel;
 mod keymap;
 mod layout;
 mod market;
+mod ledger;
 mod model;
 mod news;
 mod orders;

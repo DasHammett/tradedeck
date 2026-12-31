@@ -13,12 +13,14 @@ pub enum Tab {
     Depth,
     Order,
     Tape,
-    /// Orders / open positions / log.
+    /// Trades / summary / log.
     Orders,
+    /// Open positions and the orders working on them.
+    Positions,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [Tab::Scanner, Tab::Chart(0), Tab::Chart(1), Tab::Chart(2), Tab::Chart(3), Tab::Depth, Tab::Order, Tab::Tape, Tab::Orders];
+    pub const ALL: [Tab; 10] = [Tab::Scanner, Tab::Chart(0), Tab::Chart(1), Tab::Chart(2), Tab::Chart(3), Tab::Depth, Tab::Order, Tab::Tape, Tab::Orders, Tab::Positions];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -30,7 +32,8 @@ impl Tab {
             Tab::Depth => "Depth",
             Tab::Order => "Order",
             Tab::Tape => "Time & sales",
-            Tab::Orders => "Orders & positions",
+            Tab::Orders => "Trades",
+            Tab::Positions => "Open positions",
         }
     }
 }
@@ -41,7 +44,8 @@ pub fn default_state() -> DockState<Tab> {
     let mut ds = DockState::new(vec![Tab::Chart(0)]);
     let t = ds.main_surface_mut();
     let [main, _scan] = t.split_left(NodeIndex::root(), 0.22, vec![Tab::Scanner]);
-    let [main, _orders] = t.split_below(main, 0.82, vec![Tab::Orders]);
+    let [main, orders] = t.split_below(main, 0.82, vec![Tab::Orders]);
+    let [_positions, _orders] = t.split_left(orders, 0.5, vec![Tab::Positions]);
     let [top, mid] = t.split_below(main, 0.36, vec![Tab::Chart(3)]);
     let [_a, b] = t.split_right(top, 0.48, vec![Tab::Chart(1)]);
     let [_b, _c] = t.split_right(b, 0.5, vec![Tab::Chart(2)]);
@@ -100,8 +104,16 @@ impl Layouts {
         for n in &mut self.list {
             let present: Vec<Tab> = n.state.iter_all_tabs().map(|(_, t)| *t).collect();
             for t in Tab::ALL {
-                if !present.contains(&t) {
-                    n.state.push_to_first_leaf(t);
+                if present.contains(&t) {
+                    continue;
+                }
+                // The open positions window goes to the left of the trades panel; anything else joins the first panel.
+                let beside = (t == Tab::Positions).then(|| n.state.find_tab(&Tab::Orders)).flatten();
+                match beside {
+                    Some(path) if path.surface == egui_dock::SurfaceIndex::main() => {
+                        n.state.main_surface_mut().split_left(path.node, 0.5, vec![t]);
+                    }
+                    _ => n.state.push_to_first_leaf(t),
                 }
             }
         }

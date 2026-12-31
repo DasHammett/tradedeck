@@ -56,7 +56,7 @@ pub enum BrokerEvent {
     /// `realized` is TWS's own realized P&L (net of commissions) on a closing execution.
     Commission { exec_id: String, amount: f64, realized: Option<f64> },
     /// One execution (a fill, or part of one) of an order: what the Orders tab needs for its P&L and commission columns.
-    Fill { order_id: i32, exec_id: String, symbol: String, sell: bool, shares: f64, price: f64, replay: bool },
+    Fill { order_id: i32, exec_id: String, symbol: String, sell: bool, shares: f64, price: f64, exchange: String, time: u64, replay: bool },
 }
 
 pub enum Command {
@@ -961,7 +961,19 @@ fn fill_event(e: &ibapi::orders::ExecutionData, replay: bool) -> BrokerEvent {
         sell: matches!(e.execution.side, ibapi::orders::ExecutionSide::Sold),
         shares: e.execution.shares,
         price: e.execution.price,
+        exchange: e.execution.exchange.clone(),
+        time: exec_time(&e.execution),
         replay,
+    }
+}
+
+/// When an execution happened, as unix seconds (the time of receipt if TWS's text cannot be read).
+fn exec_time(x: &ibapi::orders::Execution) -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match x.time_parsed() {
+        Some(ibapi::WireTime::Utc(t)) => u64::try_from(t.unix_timestamp()).unwrap_or(now),
+        Some(ibapi::WireTime::Zoned { local, zone }) => crate::timefmt::wall_to_unix(local.assume_utc().unix_timestamp(), &zone).unwrap_or(now),
+        _ => now,
     }
 }
 
@@ -1142,7 +1154,7 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                         let (q, a) = *e;
                         out.log(format!("ORDER  #{sim_order_id} {} {} {} @ {} limit sent (simulated)", req.side.word(), req.qty, req.symbol, req.limit));
                         out.send(BrokerEvent::OrderInfo { id: sim_order_id, symbol: req.symbol.clone(), side: req.side.word().to_string(), qty: req.qty, limit: Some(req.limit), kind: if req.ioc { "LMT IOC".into() } else { "LMT".into() }, parent: 0 });
-                        out.send(BrokerEvent::Fill { order_id: sim_order_id, exec_id: format!("sim{sim_order_id}"), symbol: req.symbol.clone(), sell: req.side == crate::orders::Side::Sell, shares: req.qty, price: req.limit, replay: false });
+                        out.send(BrokerEvent::Fill { order_id: sim_order_id, exec_id: format!("sim{sim_order_id}"), symbol: req.symbol.clone(), sell: req.side == crate::orders::Side::Sell, shares: req.qty, price: req.limit, exchange: "SIM".into(), time: crate::burst::now_secs() as u64, replay: false });
                         let comm = (req.qty * 0.005).max(1.0);
                         let realized = (req.side == crate::orders::Side::Sell).then(|| (req.limit - a) * req.qty - comm);
                         out.send(BrokerEvent::Commission { exec_id: format!("sim{sim_order_id}"), amount: comm, realized });
@@ -1183,7 +1195,7 @@ pub fn simulate(cfg: Config, wake: impl Fn() + Send + Sync + 'static) -> BrokerH
                             }
                             e.0 = new_qty;
                             let (q, a) = *e;
-                            out.send(BrokerEvent::Fill { order_id: pid, exec_id: format!("sim{pid}"), symbol: req.symbol.clone(), sell: req.side == Side::Sell, shares: req.qty, price: entry, replay: false });
+                            out.send(BrokerEvent::Fill { order_id: pid, exec_id: format!("sim{pid}"), symbol: req.symbol.clone(), sell: req.side == Side::Sell, shares: req.qty, price: entry, exchange: "SIM".into(), time: crate::burst::now_secs() as u64, replay: false });
                             out.send(BrokerEvent::Commission { exec_id: format!("sim{pid}"), amount: (req.qty * 0.005).max(1.0), realized: None });
                             out.send(BrokerEvent::OrderStatus { id: pid, symbol: req.symbol.clone(), status: "Filled".into(), filled: req.qty, remaining: 0.0, avg_price: Some(entry), terminal: true });
                             out.send(BrokerEvent::Position { symbol: req.symbol.clone(), qty: q, avg_cost: a });

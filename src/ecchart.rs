@@ -50,6 +50,8 @@ pub struct EcChart {
     tf: Option<Tf>,
     first_t: u64,
     last_t: u64,
+    /// (time, volume) of the bars last given to the chart, to see when a history reaches back into them.
+    seen: Vec<(u64, u64)>,
     /// Start time of the first demo candle, for candles that carry an index instead of a time.
     demo_base: u64,
     top: TopToolbar,
@@ -202,6 +204,7 @@ impl EcChart {
             tf: None,
             first_t: 0,
             last_t: 0,
+            seen: Vec::new(),
             demo_base: 0,
             top,
             draw: {
@@ -300,7 +303,9 @@ impl EcChart {
         let demo = last.t < 1_000_000_000;
         // A history that starts later than before is just the rolling window sliding as bars are added: that is
         // not a reload (reloading re-centres the view), only older data or another symbol/timeframe is.
-        let changed = self.symbol != symbol || self.tf != Some(tf) || first.t < self.first_t || last.t < self.last_t;
+        // A history that fills a gap (bars between the cached ones and the ones built live since) or completes a bar
+        // the cache held unfinished changes bars behind the newest: the chart is given the series again.
+        let changed = self.symbol != symbol || self.tf != Some(tf) || first.t < self.first_t || last.t < self.last_t || behind_changed(&self.seen, candles);
         if changed {
             let symbol_changed = self.symbol != symbol;
             if symbol_changed {
@@ -318,6 +323,7 @@ impl EcChart {
             self.tf = Some(tf);
             self.first_t = first.t;
             self.last_t = last.t;
+            self.seen = fingerprint(candles);
             if symbol_changed {
                 self.load_drawings(symbol);
             }
@@ -337,6 +343,7 @@ impl EcChart {
         }
         self.first_t = first.t;
         self.last_t = last.t;
+        self.seen = fingerprint(candles);
     }
 
     fn on_menu(&mut self, ctx: &egui::Context, action: ChartContextAction, trade: &mut TradeUi, symbol: &str) {
@@ -612,6 +619,25 @@ pub struct EcOut {
     pub modify: Option<(i32, f64)>,
 }
 
+/// What identifies a bar for change detection: its opening time and its volume.
+fn fingerprint(candles: &[Candle]) -> Vec<(u64, u64)> {
+    candles.iter().map(|c| (c.t, c.v.to_bits())).collect()
+}
+
+/// True when the bars before the newest one are not what the chart was given last time: bars inserted between
+/// old ones, or a bar whose volume changed after it closed. The newest bar is left out, it is the one forming.
+/// Bars sliding off the old end or appended at the new end are not a change.
+fn behind_changed(prev: &[(u64, u64)], now: &[Candle]) -> bool {
+    let (Some(first), Some(prev_last)) = (now.first(), prev.last()) else { return false };
+    let lo = prev[0].0.max(first.t);
+    let hi = prev_last.0;
+    let a = &prev[prev.partition_point(|p| p.0 < lo)..prev.partition_point(|p| p.0 < hi)];
+    let b_from = now.partition_point(|c| c.t < lo);
+    let b_to = now.partition_point(|c| c.t < hi);
+    let b = &now[b_from..b_to];
+    a.len() != b.len() || a.iter().zip(b).any(|(p, c)| p.0 != c.t || p.1 != c.v.to_bits())
+}
+
 #[cfg(test)]
 mod view_tests {
     use super::*;
@@ -737,5 +763,55 @@ mod view_tests {
             assert!((now - want).abs() < 0.05, "pos {pos}: offset {start} -> {now}, wanted {want}");
             assert!((span_now - span).abs() < 0.05, "pos {pos}: zoom changed {span} -> {span_now}");
         }
+    }
+
+    /// Back on a symbol: the cache gives bars up to a while ago, a trade opens a bar now, and then the history
+    /// that fills what is between arrives. The chart must show those bars too.
+    #[test]
+    fn a_history_that_fills_a_gap_reaches_the_chart() {
+        let ctx = egui::Context::default();
+        let mut ec = EcChart::new();
+        let cached: Vec<Candle> = (0..100).map(candle).collect();
+        ec.sync("TEST", Tf::M1, &cached, false);
+        frame(&ctx, &mut ec, 0.0);
+        // ten minutes later a live trade opens a new bar
+        let mut with_live = cached.clone();
+        with_live.push(candle(110));
+        ec.sync("TEST", Tf::M1, &with_live, false);
+        assert_eq!(ec.chart.bars(SeriesId::MAIN).len(), 101);
+        // the download arrives: the bars of the gap and the live bar
+        let full: Vec<Candle> = (0..=110).map(candle).collect();
+        ec.sync("TEST", Tf::M1, &full, false);
+        frame(&ctx, &mut ec, 0.1);
+        assert_eq!(ec.chart.bars(SeriesId::MAIN).len(), 111, "the gap bars are missing");
+        // normal running afterwards does not reload: the forming bar changes, a bar opens, the oldest drops
+        let mut next = full.clone();
+        next.last_mut().unwrap().c += 0.1;
+        next.last_mut().unwrap().v += 5.0;
+        ec.sync("TEST", Tf::M1, &next, false);
+        next.push(candle(111));
+        next.remove(0);
+        ec.sync("TEST", Tf::M1, &next, false);
+        assert_eq!(ec.chart.bars(SeriesId::MAIN).len(), 112);
+    }
+
+    #[test]
+    fn only_a_change_behind_the_newest_bar_counts() {
+        let a: Vec<Candle> = (0..10).map(candle).collect();
+        let seen = fingerprint(&a);
+        assert!(!behind_changed(&seen, &a));
+        let mut forming = a.clone();
+        forming[9].v += 1.0;
+        assert!(!behind_changed(&seen, &forming));
+        let mut slid: Vec<Candle> = a[2..].to_vec();
+        slid.push(candle(10));
+        assert!(!behind_changed(&seen, &slid));
+        let mut done = a.clone();
+        done[5].v += 1.0;
+        assert!(behind_changed(&seen, &done));
+        let mut gap: Vec<Candle> = (0..4).map(candle).collect();
+        gap.extend((8..11).map(candle));
+        let seen_gap = fingerprint(&gap);
+        assert!(behind_changed(&seen_gap, &(0..11).map(candle).collect::<Vec<_>>()));
     }
 }
