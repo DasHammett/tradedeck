@@ -138,7 +138,9 @@ fn round_down(price: f64, tick: f64) -> f64 {
 
 /// Builds the order, or says why it cannot be placed.
 /// `position` is the signed shares held (negative = short).
-pub fn plan(side: Side, amount: Amount, bid: f64, ask: f64, last: f64, position: f64, cfg: &OrderCfg) -> Result<Plan, String> {
+/// `room` is the buying power still free (what TWS reports, less the buys already working): a hard cap on anything
+/// that opens or adds to a position. `None` (not received yet) refuses such an order.
+pub fn plan(side: Side, amount: Amount, bid: f64, ask: f64, last: f64, position: f64, room: Option<f64>, cfg: &OrderCfg) -> Result<Plan, String> {
     let touch = |p: f64| if p > 0.0 { p } else { last };
     let aggressive = !cfg.passive;
     let reference = match (side, aggressive) {
@@ -179,7 +181,22 @@ pub fn plan(side: Side, amount: Amount, bid: f64, ask: f64, last: f64, position:
     if qty * limit > cfg.max_dollars {
         return Err(format!("${:.0} is over the limit of ${:.0} (Settings)", qty * limit, cfg.max_dollars));
     }
+    // What the order opens or adds: all of a buy, the part of a sell beyond the position.
+    let opening = if side == Side::Buy { qty } else { (qty - position.max(0.0)).max(0.0) };
+    check_room(opening * limit, room)?;
     Ok(Plan { side, qty, limit, reference })
+}
+
+/// Refuses an order whose cost is more than the buying power that is free.
+pub fn check_room(cost: f64, room: Option<f64>) -> Result<(), String> {
+    if cost <= 0.0 {
+        return Ok(());
+    }
+    match room {
+        None => Err("Buying power not received from TWS yet".into()),
+        Some(r) if cost > r + 0.005 => Err(format!("${cost:.0} is over your free buying power of ${r:.0}")),
+        Some(_) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -192,56 +209,71 @@ mod tests {
 
     #[test]
     fn buy_crosses_the_spread_and_sell_hits_the_bid() {
-        let b = plan(Side::Buy, Amount::Shares(400.0), 5.69, 5.71, 5.70, 0.0, &cfg()).unwrap();
+        let b = plan(Side::Buy, Amount::Shares(400.0), 5.69, 5.71, 5.70, 0.0, Some(1e9), &cfg()).unwrap();
         assert_eq!((b.qty, b.limit), (400.0, 5.73));
-        let s = plan(Side::Sell, Amount::Shares(100.0), 5.69, 5.71, 5.70, 400.0, &cfg()).unwrap();
+        let s = plan(Side::Sell, Amount::Shares(100.0), 5.69, 5.71, 5.70, 400.0, Some(1e9), &cfg()).unwrap();
         assert_eq!(s.limit, 5.67);
     }
 
     #[test]
     fn passive_joins_the_near_side() {
         let c = OrderCfg { passive: true, ..cfg() };
-        assert_eq!(plan(Side::Buy, Amount::Shares(100.0), 5.69, 5.71, 5.70, 0.0, &c).unwrap().limit, 5.69);
-        assert_eq!(plan(Side::Sell, Amount::Shares(100.0), 5.69, 5.71, 5.70, 100.0, &c).unwrap().limit, 5.71);
+        assert_eq!(plan(Side::Buy, Amount::Shares(100.0), 5.69, 5.71, 5.70, 0.0, Some(1e9), &c).unwrap().limit, 5.69);
+        assert_eq!(plan(Side::Sell, Amount::Shares(100.0), 5.69, 5.71, 5.70, 100.0, Some(1e9), &c).unwrap().limit, 5.71);
     }
 
     #[test]
     fn dollar_amount_becomes_whole_shares() {
-        let p = plan(Side::Buy, Amount::Dollars(1000.0), 2.99, 3.00, 3.0, 0.0, &cfg()).unwrap();
+        let p = plan(Side::Buy, Amount::Dollars(1000.0), 2.99, 3.00, 3.0, 0.0, Some(1e9), &cfg()).unwrap();
         assert_eq!(p.qty, 331.0); // 1000 / 3.02
-        assert!(plan(Side::Buy, Amount::Dollars(2.0), 2.99, 3.00, 3.0, 0.0, &cfg()).is_err());
+        assert!(plan(Side::Buy, Amount::Dollars(2.0), 2.99, 3.00, 3.0, 0.0, Some(1e9), &cfg()).is_err());
     }
 
     #[test]
     fn half_and_full_position() {
-        let h = plan(Side::Sell, Amount::Fraction(0.5), 5.69, 5.71, 5.7, 401.0, &cfg()).unwrap();
+        let h = plan(Side::Sell, Amount::Fraction(0.5), 5.69, 5.71, 5.7, 401.0, Some(1e9), &cfg()).unwrap();
         assert_eq!(h.qty, 200.0);
-        let f = plan(Side::Sell, Amount::Fraction(1.0), 5.69, 5.71, 5.7, 401.0, &cfg()).unwrap();
+        let f = plan(Side::Sell, Amount::Fraction(1.0), 5.69, 5.71, 5.7, 401.0, Some(1e9), &cfg()).unwrap();
         assert_eq!(f.qty, 401.0);
-        assert_eq!(plan(Side::Sell, Amount::Fraction(0.5), 5.69, 5.71, 5.7, 1.0, &cfg()).unwrap().qty, 1.0);
-        assert!(plan(Side::Sell, Amount::Fraction(1.0), 5.69, 5.71, 5.7, 0.0, &cfg()).is_err());
-        assert!(plan(Side::Buy, Amount::Fraction(1.0), 5.69, 5.71, 5.7, 100.0, &cfg()).is_err());
+        assert_eq!(plan(Side::Sell, Amount::Fraction(0.5), 5.69, 5.71, 5.7, 1.0, Some(1e9), &cfg()).unwrap().qty, 1.0);
+        assert!(plan(Side::Sell, Amount::Fraction(1.0), 5.69, 5.71, 5.7, 0.0, Some(1e9), &cfg()).is_err());
+        assert!(plan(Side::Buy, Amount::Fraction(1.0), 5.69, 5.71, 5.7, 100.0, Some(1e9), &cfg()).is_err());
     }
 
     #[test]
     fn a_sell_cannot_open_a_short_unless_allowed() {
-        assert!(plan(Side::Sell, Amount::Shares(500.0), 5.69, 5.71, 5.7, 400.0, &cfg()).is_err());
-        assert!(plan(Side::Sell, Amount::Shares(100.0), 5.69, 5.71, 5.7, 0.0, &cfg()).is_err());
+        assert!(plan(Side::Sell, Amount::Shares(500.0), 5.69, 5.71, 5.7, 400.0, Some(1e9), &cfg()).is_err());
+        assert!(plan(Side::Sell, Amount::Shares(100.0), 5.69, 5.71, 5.7, 0.0, Some(1e9), &cfg()).is_err());
         let c = OrderCfg { allow_short: true, ..cfg() };
-        assert!(plan(Side::Sell, Amount::Shares(500.0), 5.69, 5.71, 5.7, 400.0, &c).is_ok());
+        assert!(plan(Side::Sell, Amount::Shares(500.0), 5.69, 5.71, 5.7, 400.0, Some(1e9), &c).is_ok());
     }
 
     #[test]
     fn size_limits_are_enforced() {
-        assert!(plan(Side::Buy, Amount::Shares(6000.0), 1.0, 1.01, 1.0, 0.0, &cfg()).is_err());
-        assert!(plan(Side::Buy, Amount::Shares(3000.0), 5.69, 5.71, 5.7, 0.0, &cfg()).is_err()); // $17k
-        assert!(plan(Side::Buy, Amount::Shares(1000.0), 5.69, 5.71, 5.7, 0.0, &cfg()).is_ok());
+        assert!(plan(Side::Buy, Amount::Shares(6000.0), 1.0, 1.01, 1.0, 0.0, Some(1e9), &cfg()).is_err());
+        assert!(plan(Side::Buy, Amount::Shares(3000.0), 5.69, 5.71, 5.7, 0.0, Some(1e9), &cfg()).is_err()); // $17k
+        assert!(plan(Side::Buy, Amount::Shares(1000.0), 5.69, 5.71, 5.7, 0.0, Some(1e9), &cfg()).is_ok());
     }
 
     #[test]
     fn sub_dollar_stocks_use_small_ticks_and_a_capped_buffer() {
-        let p = plan(Side::Buy, Amount::Shares(1000.0), 0.4990, 0.5000, 0.5, 0.0, &cfg()).unwrap();
+        let p = plan(Side::Buy, Amount::Shares(1000.0), 0.4990, 0.5000, 0.5, 0.0, Some(1e9), &cfg()).unwrap();
         assert_eq!(p.limit, 0.51); // 2 cents is 4 %, the buffer is capped at 2 % = 0.01
-        assert!(plan(Side::Buy, Amount::Shares(100.0), 0.0, 0.0, 0.0, 0.0, &cfg()).is_err());
+        assert!(plan(Side::Buy, Amount::Shares(100.0), 0.0, 0.0, 0.0, 0.0, Some(1e9), &cfg()).is_err());
+    }
+
+    #[test]
+    fn buying_power_is_a_hard_cap() {
+        let buy = |qty: f64, room: Option<f64>| plan(Side::Buy, Amount::Shares(qty), 0.99, 1.00, 1.0, 0.0, room, &OrderCfg { max_shares: 1e9, max_dollars: 1e9, ..cfg() });
+        // 4000 shares at about $1.02 cost $4,080
+        assert!(buy(4000.0, Some(5000.0)).is_ok());
+        assert!(buy(4000.0, Some(4000.0)).unwrap_err().contains("buying power"));
+        // unknown buying power refuses
+        assert!(buy(1.0, None).unwrap_err().contains("not received"));
+        // a sell of the position needs none; a sell beyond it (short) does
+        let cfg2 = OrderCfg { allow_short: true, ..cfg() };
+        assert!(plan(Side::Sell, Amount::Shares(100.0), 1.0, 1.01, 1.0, 100.0, None, &cfg2).is_ok());
+        assert!(plan(Side::Sell, Amount::Shares(5000.0), 1.0, 1.01, 1.0, 100.0, Some(1000.0), &cfg2).is_err());
+        assert!(check_room(0.0, None).is_ok());
     }
 }

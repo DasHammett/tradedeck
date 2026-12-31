@@ -42,6 +42,19 @@ pub struct ChartView {
     pub manual: Option<(f64, f64)>,
 }
 
+/// How many shares a bracket on the chart is for.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum DraftSize {
+    /// The risk set in Settings > Orders, over the stop distance.
+    #[default]
+    Settings,
+    /// This many dollars lost if the stop is hit.
+    Risk(f64),
+    Shares(f64),
+    /// This many dollars at the entry price.
+    Dollars(f64),
+}
+
 /// A bracket being laid out on a chart: entry, stop and target lines the user can drag.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
@@ -51,6 +64,7 @@ pub struct Draft {
     pub entry: f64,
     pub stop: f64,
     pub tp: f64,
+    pub size: DraftSize,
 }
 
 /// Chart-trading state: armed (waiting for a click on a price) or a draft on one chart.
@@ -62,6 +76,9 @@ pub struct TradeUi {
     pub draft: Option<Draft>,
     /// A click while Sell was armed: sell the position with a plain limit order at this price (no bracket).
     pub sell_at: Option<f64>,
+    /// The size the next bracket gets: set by a hotkey that has its own, back to the Settings risk when the Buy
+    /// button of a chart arms it.
+    pub draft_size: DraftSize,
 }
 
 /// What the chart needs to size and allow a bracket.
@@ -69,6 +86,8 @@ pub struct TradeEnv {
     pub risk: f64,
     pub max_shares: f64,
     pub max_dollars: f64,
+    /// Buying power still free (TWS's, less the buys already working); a hard cap. None: not received yet.
+    pub room: Option<f64>,
     /// None when the bracket can be sent, else the reason it cannot.
     pub blocked: Option<String>,
 }
@@ -77,8 +96,20 @@ pub struct TradeEnv {
 /// Returns (shares, limited by a size cap).
 pub fn bracket_qty(d: &Draft, env: &TradeEnv) -> (f64, bool) {
     let dist = (d.entry - d.stop).abs().max(tick(d.entry));
-    let raw = (env.risk / dist).floor().max(1.0);
-    let cap = env.max_shares.min((env.max_dollars / d.entry.max(1e-6)).floor()).max(1.0);
+    let raw = match d.size {
+        DraftSize::Settings => env.risk / dist,
+        DraftSize::Risk(r) => r / dist,
+        DraftSize::Shares(n) => n,
+        DraftSize::Dollars(x) => x / d.entry.max(1e-6),
+    }
+    .floor()
+    .max(1.0);
+    let mut cap = env.max_shares.min((env.max_dollars / d.entry.max(1e-6)).floor());
+    if let Some(room) = env.room {
+        cap = cap.min((room / d.entry.max(1e-6)).floor());
+    }
+    // Less than one share fits: one share is shown, and the check at the send refuses it.
+    let cap = cap.max(1.0);
     (raw.min(cap), raw > cap)
 }
 
@@ -283,6 +314,7 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
                 let b = egui::Button::new(RichText::new(label).size(ui_sz(12.0)).color(if on { BG } else { col })).fill(if on { col } else { col.gamma_multiply(0.12) }).stroke(Stroke::new(1.0, col));
                 if ui.add(b).on_hover_text(format!("Lay out a {} bracket: click a price on any chart, drag the lines, then press Confirm. (Ctrl+{})", label.to_lowercase(), if side == Side::Buy { "B" } else { "Shift+S" })).clicked() {
                     ctl.trade.armed = if on { None } else { Some(side) };
+                    ctl.trade.draft_size = DraftSize::Settings;
                     ctl.trade.draft = None;
                     *ctl.tool = Tool::None;
                 }
@@ -513,7 +545,7 @@ pub fn chart_card(ui: &mut Ui, slot: usize, tf: Tf, symbol: &str, candles: &[Can
                     ctl.trade.sell_at = Some(entry);
                 } else {
                     let dist = r2(((ph - pl) * 0.1).max(tk * 5.0));
-                    ctl.trade.draft = Some(Draft { symbol: symbol.to_string(), slot, side, entry, stop: r2(entry - dist), tp: r2(entry + 2.0 * dist) });
+                    ctl.trade.draft = Some(Draft { symbol: symbol.to_string(), slot, side, entry, stop: r2(entry - dist), tp: r2(entry + 2.0 * dist), size: ctl.trade.draft_size });
                 }
                 ctl.trade.armed = None;
             }
@@ -683,19 +715,23 @@ pub fn draw_draft(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect
     p.rect_filled(b, CornerRadius::same(5), CARD);
     p.rect_stroke(b, CornerRadius::same(5), Stroke::new(1.0, BLUE), StrokeKind::Inside);
     p.text(b.min + Vec2::new(8.0, 10.0), Align2::LEFT_CENTER, format!("{side_word} {qty} @ {}", fmt_price(d.entry)), mono(13.0), BLUE);
-    let sub = if capped { format!("risk ${:.0} · {rr:.1}R · size capped", qty * risk) } else { format!("risk ${:.0} · {rr:.1}R", qty * risk) };
+    let sub = if capped { format!("risk ${:.0} · {rr:.1}R · size capped (limits or buying power)", qty * risk) } else { format!("risk ${:.0} · {rr:.1}R", qty * risk) };
     p.text(b.min + Vec2::new(8.0, 26.0), Align2::LEFT_CENTER, sub, mono(11.0), if capped { AMBER } else { MUTED });
     let col = if long { GREEN } else { RED };
     let ok_r = Rect::from_min_size(b.min + Vec2::new(8.0, 40.0), Vec2::new(128.0, 24.0));
     let x_r = Rect::from_min_size(b.min + Vec2::new(142.0, 40.0), Vec2::new(38.0, 24.0));
-    let enabled = env.blocked.is_none();
+    // Whatever the limits leave, one share must still fit in the free buying power.
+    let over = env.room.is_none_or(|r| qty * d.entry > r + 0.005);
+    let enabled = env.blocked.is_none() && !over;
     let ok = ui.interact(ok_r, ui.id().with(("bracket-ok", slot)), if enabled { Sense::click() } else { Sense::hover() });
     p.rect_filled(ok_r, CornerRadius::same(5), col.gamma_multiply(if !enabled { 0.08 } else if ok.hovered() { 0.45 } else { 0.22 }));
     p.rect_stroke(ok_r, CornerRadius::same(5), Stroke::new(1.0, col.gamma_multiply(if enabled { 1.0 } else { 0.4 })), StrokeKind::Inside);
     p.text(ok_r.center(), Align2::CENTER_CENTER, format!("Confirm {}", side_word.to_lowercase()), mono(12.0), col.gamma_multiply(if enabled { 1.0 } else { 0.4 }));
-    let ok = match &env.blocked {
-        Some(why) => ok.on_hover_text(why.clone()),
-        None => ok.on_hover_text("Send the entry with its stop and target attached"),
+    let ok = match (&env.blocked, env.room) {
+        (Some(why), _) => ok.on_hover_text(why.clone()),
+        (None, None) => ok.on_hover_text("Buying power not received from TWS yet"),
+        (None, Some(r)) if over => ok.on_hover_text(format!("Not enough buying power: ${r:.0} free, this needs ${:.0}", qty * d.entry)),
+        _ => ok.on_hover_text("Send the entry with its stop and target attached"),
     };
     let xr = ui.interact(x_r, ui.id().with(("bracket-x", slot)), Sense::click());
     p.rect_filled(x_r, CornerRadius::same(5), if xr.hovered() { BORDER } else { BG });
@@ -874,21 +910,41 @@ mod bracket_tests {
     use super::*;
 
     fn draft(entry: f64, stop: f64) -> Draft {
-        Draft { symbol: "ABCD".into(), slot: 0, side: Side::Buy, entry, stop, tp: entry + 2.0 * (entry - stop) }
+        Draft { symbol: "ABCD".into(), slot: 0, side: Side::Buy, entry, stop, tp: entry + 2.0 * (entry - stop), size: DraftSize::Settings }
     }
 
     #[test]
     fn shares_come_from_the_risk_budget_and_stop_distance() {
-        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 100_000.0, blocked: None };
+        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 100_000.0, room: Some(1e9), blocked: None };
         assert_eq!(bracket_qty(&draft(5.56, 5.46), &env), (500.0, false));
     }
 
     #[test]
     fn size_limits_cap_the_shares() {
-        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 10_000.0, blocked: None };
+        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 10_000.0, room: Some(1e9), blocked: None };
         // $50 / $0.01 = 5000 shares, but 5000 x 5.56 is over $10,000
         let (q, capped) = bracket_qty(&draft(5.56, 5.55), &env);
         assert_eq!(q, 1798.0);
         assert!(capped);
+    }
+
+    #[test]
+    fn a_hotkey_can_size_by_its_own_risk_shares_or_dollars() {
+        let env = TradeEnv { risk: 50.0, max_shares: 5000.0, max_dollars: 100_000.0, room: Some(1e9), blocked: None };
+        let with = |size| Draft { size, ..draft(5.56, 5.46) };
+        assert_eq!(bracket_qty(&with(DraftSize::Settings), &env).0, 500.0);
+        assert_eq!(bracket_qty(&with(DraftSize::Risk(100.0)), &env).0, 1000.0);
+        assert_eq!(bracket_qty(&with(DraftSize::Shares(300.0)), &env).0, 300.0);
+        assert_eq!(bracket_qty(&with(DraftSize::Dollars(1000.0)), &env).0, 179.0);
+        // the size limits still apply
+        assert_eq!(bracket_qty(&with(DraftSize::Shares(9000.0)), &env), (5000.0, true));
+    }
+
+    #[test]
+    fn buying_power_caps_the_bracket_shares() {
+        // $50 over a one cent stop at $1.00 is 5000 shares, but only $1,500 is free
+        let env = TradeEnv { risk: 50.0, max_shares: 50_000.0, max_dollars: 1e9, room: Some(1500.0), blocked: None };
+        let (q, capped) = bracket_qty(&draft(1.0, 0.99), &env);
+        assert_eq!((q, capped), (1500.0, true));
     }
 }

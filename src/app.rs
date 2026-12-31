@@ -61,6 +61,8 @@ struct Account {
     id: String,
     net_liq: Option<f64>,
     buying_power: Option<f64>,
+    /// Cash moved by fills since TWS last reported buying power (buys spend it, sells give it back at once).
+    cash_delta: f64,
     daily: Option<f64>,
     unrealized: Option<f64>,
     realized: Option<f64>,
@@ -351,6 +353,15 @@ impl App {
                 self.log(&format!("ORDER  #{id} not changed: {} shares already filled", fmt_size(filled)));
                 return;
             }
+            // Raising a working buy takes more buying power: only the added shares are checked.
+            if let Some(o) = self.orders.iter().find(|o| o.id == id).filter(|o| o.side == "BUY" && o.open && q > o.qty) {
+                let added = (q - o.qty) * o.limit.unwrap_or(0.0);
+                if let Err(e) = crate::orders::check_room(added, self.buying_room()) {
+                    self.log(&format!("ORDER  #{id} not changed: {e}"));
+                    self.ord.msg = e;
+                    return;
+                }
+            }
             let mut ids = vec![id];
             if let Some(b) = self.brackets.iter_mut().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)) {
                 b.qty = q;
@@ -393,6 +404,9 @@ impl App {
     }
 
     fn modify_leg(&mut self, id: i32, px: f64) {
+        let last = self.market.last.filter(|p| *p > 0.0);
+        let entry_id = self.brackets.iter().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)).map(|b| b.entry.0);
+        let entry_filled = entry_id.is_some_and(|e| self.orders.iter().any(|o| o.id == e && o.filled > 0.0));
         let Some(b) = self.brackets.iter_mut().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)) else { return };
         let long = b.side == Side::Buy;
         let (mut entry, mut target, mut stop) = (b.entry.1, b.target.map(|t| t.1), b.stop.map(|s| s.1));
@@ -403,8 +417,17 @@ impl App {
         } else {
             stop = Some(px);
         }
-        let ok = target.is_none_or(|t| if long { t > entry } else { t < entry }) && stop.is_none_or(|s| if long { s < entry } else { s > entry });
-        let msg = if ok { None } else { Some("ORDER  not moved: the target and stop must stay on either side of the entry") };
+        // Before the entry fills the exits must stay on either side of it. Once it has filled they are measured against
+        // the market instead, so a stop can trail up past the entry to lock gains (still below the price for a long).
+        let pivot = if entry_filled { last.unwrap_or(entry) } else { entry };
+        let ok = target.is_none_or(|t| if long { t > pivot } else { t < pivot }) && stop.is_none_or(|s| if long { s < pivot } else { s > pivot });
+        let msg = if ok {
+            None
+        } else if entry_filled {
+            Some("ORDER  not moved: the target must stay above the price and the stop below it (reverse for a short)")
+        } else {
+            Some("ORDER  not moved: the target and stop must stay on either side of the entry")
+        };
         if let Some(m) = msg {
             self.log(m);
             return;
@@ -424,10 +447,30 @@ impl App {
         }
     }
 
+    /// Buying power still free: TWS's figure less what the buys already working would take. `None` until TWS has
+    /// reported it.
+    fn buying_room(&self) -> Option<f64> {
+        let committed: f64 = self.orders.iter().filter(|o| o.open && o.side == "BUY").map(|o| (o.qty - o.filled).max(0.0) * o.limit.unwrap_or(0.0)).sum();
+        self.acct.buying_power.map(|bp| (bp + self.acct.cash_delta - committed).max(0.0))
+    }
+
+    /// The hard cap, checked again at the moment anything is sent: an order that opens or adds to a position (all of
+    /// a buy, the part of a sell beyond what is held) must fit in the buying power that is free.
+    fn check_buying_power(&self, symbol: &str, side: Side, qty: f64, price: f64) -> Result<(), String> {
+        let held = self.positions.get(symbol).map(|p| p.0).unwrap_or(0.0);
+        let opening = if side == Side::Buy { qty } else { (qty - held.max(0.0)).max(0.0) };
+        crate::orders::check_room(opening * price, self.buying_room())
+    }
+
     fn order_action(&mut self, a: OrderAction) {
         let symbol = self.market.symbol.clone();
         match a {
             OrderAction::Place(plan) => {
+                if let Err(e) = self.check_buying_power(&symbol, plan.side, plan.qty, plan.limit) {
+                    self.ord.msg = e.clone();
+                    self.log(&format!("ORDER  refused: {e}"));
+                    return;
+                }
                 let line = format!("ORDER  requested: {} {} {} @ {} limit", plan.side.word(), plan.qty, symbol, plan.limit);
                 self.log(&line);
                 self.ord.status = "sending...".into();
@@ -474,6 +517,11 @@ impl App {
     }
 
     fn send_bracket(&mut self, d: Draft, qty: f64) {
+        if let Err(e) = self.check_buying_power(&d.symbol, d.side, qty, d.entry) {
+            self.ord.msg = e.clone();
+            self.log(&format!("ORDER  bracket refused: {e}"));
+            return;
+        }
         let line = format!("ORDER  bracket requested: {} {} {} @ {} stop {} target {}", d.side.word(), qty, d.symbol, fmt_price(d.entry), fmt_price(d.stop), fmt_price(d.tp));
         self.log(&line);
         self.ord.status = "bracket sent...".into();
@@ -520,6 +568,7 @@ impl App {
         match km.action {
             crate::keymap::Action::Draft => {
                 self.trade.armed = if self.trade.armed == Some(km.side) { None } else { Some(km.side) };
+                self.trade.draft_size = km.draft_size();
                 self.trade.draft = None;
                 self.trade.key_wait = None;
                 self.key_wait = None;
@@ -552,6 +601,7 @@ impl App {
         let (bid, ask) = self.market.quote.map(|q| (q.bid, q.ask)).unwrap_or((0.0, 0.0));
         let quotes = crate::keymap::Quotes { bid, ask, chart };
         let o = self.cfg.orders.clone();
+        let room = self.buying_room();
         let result = km.resolve(&quotes, o.stop_slack).and_then(|r| {
             let price = r.kind.price();
             let held = self.positions.get(&symbol).map(|p| p.0).unwrap_or(0.0);
@@ -569,6 +619,8 @@ impl App {
             if r.side == Side::Sell && !o.allow_short && held < qty {
                 return Err("Short selling is off and the position is smaller than the order".to_string());
             }
+            let opening = if r.side == Side::Buy { qty } else { (qty - held.max(0.0)).max(0.0) };
+            crate::orders::check_room(opening * price, room)?;
             Ok((r, qty))
         });
         match result {
@@ -589,6 +641,11 @@ impl App {
     }
 
     fn send_keymap(&mut self, req: crate::broker::BracketRequest, text: String) {
+        if let Err(e) = self.check_buying_power(&req.symbol, req.side, req.qty, req.kind.price()) {
+            self.ord.msg = e.clone();
+            self.log(&format!("ORDER  refused: {e}"));
+            return;
+        }
         self.log(&format!("ORDER  requested: {text}"));
         self.ord.status = "sending...".into();
         self.ord.msg.clear();
@@ -1022,7 +1079,10 @@ impl App {
                     self.handle = None;
                 }
                 BrokerEvent::NetLiquidation(v) => self.acct.net_liq = Some(v),
-                BrokerEvent::BuyingPower(v) => self.acct.buying_power = Some(v),
+                BrokerEvent::BuyingPower(v) => {
+                    self.acct.buying_power = Some(v);
+                    self.acct.cash_delta = 0.0;
+                }
                 BrokerEvent::Pnl { daily, unrealized, realized } => {
                     self.acct.daily = daily.or(self.acct.daily);
                     self.acct.unrealized = unrealized.or(self.acct.unrealized);
@@ -1136,6 +1196,11 @@ impl App {
                         None => self.trades.push(t),
                     }
                     if !replay {
+                        if !self.acct.exec_order.contains_key(&exec_key(&exec_id)) {
+                            // Cash settles at once: a buy spends it and a sell frees it, without waiting for TWS's next summary.
+                            let cash = shares * price;
+                            self.acct.cash_delta += if sell { cash } else { -cash };
+                        }
                         self.acct.on_fill(order_id, &exec_id, shares, price);
                     }
                 }
@@ -1230,7 +1295,7 @@ impl App {
             let m = &self.market;
             let (bid, ask) = m.quote.map(|q| (q.bid, q.ask)).unwrap_or((0.0, 0.0));
             let (pos, avg) = self.positions.get(&m.symbol).copied().unwrap_or((0.0, 0.0));
-            OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg }
+            OrderEnv { symbol: m.symbol.clone(), connected: live && !m.symbol.is_empty(), paper: self.cfg.is_paper_port(), bid, ask, last: m.last.unwrap_or(0.0), position: pos, avg, room: self.buying_room() }
         };
         let trade_env = {
             let o = &self.cfg.orders;
@@ -1246,7 +1311,7 @@ impl App {
             } else {
                 None
             };
-            TradeEnv { risk: o.risk_dollars, max_shares: o.max_shares, max_dollars: o.max_dollars, blocked }
+            TradeEnv { risk: o.risk_dollars, max_shares: o.max_shares, max_dollars: o.max_dollars, room: self.buying_room(), blocked }
         };
         FrameCtx {
             live,
@@ -2110,7 +2175,7 @@ impl App {
                         });
                         ui.label(RichText::new(match k.action {
                             crate::keymap::Action::Order => "sends the order described below",
-                            crate::keymap::Action::Draft => "arms a bracket on the 1-minute chart: click a price, drag the lines, confirm (size from the risk in Settings > Orders)",
+                            crate::keymap::Action::Draft => "arms a bracket on the 1-minute chart: click a price, drag the lines, confirm",
                             crate::keymap::Action::Cancel => "cancels the open orders of the symbol on screen",
                         }).size(ui_sz(12.0)).color(MUTED));
                     });
@@ -2131,6 +2196,36 @@ impl App {
                     });
                     ui.end_row();
                     if !order {
+                        // A chart bracket: how many shares it is for.
+                        ui.label(RichText::new("Quantity").color(MUTED));
+                        ui.horizontal(|ui| {
+                            if k.size == crate::keymap::SizeKind::Percent {
+                                k.size = crate::keymap::SizeKind::Panel;
+                            }
+                            let label = |t: crate::keymap::SizeKind| if t == crate::keymap::SizeKind::Panel { "Risk from Settings" } else { t.label() };
+                            egui::ComboBox::from_id_salt(("kmq", i)).selected_text(label(k.size)).show_ui(ui, |ui| {
+                                for t in crate::keymap::SizeKind::DRAFT {
+                                    ui.selectable_value(&mut k.size, t, label(t));
+                                }
+                            });
+                            match k.size {
+                                crate::keymap::SizeKind::Risk => {
+                                    ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=1e5).speed(5.0).prefix("$"));
+                                    ui.label(RichText::new("lost if the stop is hit: shares = risk / stop distance").size(ui_sz(12.0)).color(MUTED));
+                                }
+                                crate::keymap::SizeKind::Shares => {
+                                    ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=1e6).speed(10.0).suffix(" shares"));
+                                }
+                                crate::keymap::SizeKind::Dollars => {
+                                    ui.add(egui::DragValue::new(&mut k.size_value).range(1.0..=1e7).speed(50.0).prefix("$"));
+                                    ui.label(RichText::new("at the entry price").size(ui_sz(12.0)).color(MUTED));
+                                }
+                                _ => {
+                                    ui.label(RichText::new("the risk set in Settings > Orders, over the stop distance").size(ui_sz(12.0)).color(MUTED));
+                                }
+                            }
+                        });
+                        ui.end_row();
                         return;
                     }
                     ui.label(RichText::new("Type").color(MUTED));
@@ -2175,7 +2270,7 @@ impl App {
                             }
                         });
                         match k.size {
-                            crate::keymap::SizeKind::Panel => {
+                            crate::keymap::SizeKind::Panel | crate::keymap::SizeKind::Risk => {
                                 ui.label(RichText::new("the shares or $ amount set in the order panel").size(ui_sz(12.0)).color(MUTED));
                             }
                             crate::keymap::SizeKind::Shares => {
@@ -2220,7 +2315,7 @@ impl App {
                 ui.add_space(4.0);
                 let summary = match k.action {
                     crate::keymap::Action::Order => k.summary(),
-                    crate::keymap::Action::Draft => format!("{} bracket laid out on the chart", k.side.word()),
+                    crate::keymap::Action::Draft => format!("{} bracket laid out on the chart, {}", k.side.word(), match k.size { crate::keymap::SizeKind::Risk => format!("${} risked at the stop", k.size_value), crate::keymap::SizeKind::Shares => format!("{} shares", k.size_value), crate::keymap::SizeKind::Dollars => format!("${} at the entry", k.size_value), _ => "sized by the risk in Settings".to_string() }),
                     crate::keymap::Action::Cancel => "Cancel this symbol's open orders".to_string(),
                 };
                 ui.label(RichText::new(summary).size(ui_sz(12.0)).color(MUTED));
@@ -2577,8 +2672,6 @@ impl App {
     /// commissions and realized P&L.
     fn trades_table(&mut self, ui: &mut Ui) {
         let mut widths = self.layout.trades_cols;
-        table_header(ui, "trades", &["TIME", "SYMBOL", "ACTION", "QTY", "PRICE", "EXCHANGE", "COMMISSION", "REALIZED P&L"], &mut widths);
-        self.layout.trades_cols = widths;
         let money = |v: f64| (format!("{}${:.2}", if v < 0.0 { "-" } else { "+" }, v.abs()), if v > 0.005 { GREEN } else if v < -0.005 { RED } else { TEXT });
         let comm_cell = |c: Option<f64>| match c {
             Some(c) if c > 0.0 => (format!("${c:.2}"), AMBER),
@@ -2594,7 +2687,7 @@ impl App {
                     _ => ("-".to_string(), MUTED),
                 };
                 [
-                    (format!("  {}", crate::timefmt::et_hms(t.time)), MUTED),
+                    (crate::timefmt::et_hms(t.time), MUTED),
                     (t.symbol.clone(), if nested { MUTED } else { TEXT }),
                     (if t.sell { "SELL" } else { "BUY" }.to_string(), if t.sell { RED } else { GREEN }),
                     (fmt_size(t.shares), TEXT),
@@ -2612,7 +2705,7 @@ impl App {
             let pnls: Vec<f64> = fills.iter().filter(|t| t.sell).filter_map(|t| self.acct.exec_pnl.get(&t.key).copied()).collect();
             let exch = if g.exchanges.len() > 1 { format!("{} + {}", g.exchanges[0], g.exchanges.len() - 1) } else { g.exchanges[0].clone() };
             let head = [
-                (format!("  {}", crate::timefmt::et_hms(g.time)), MUTED),
+                (crate::timefmt::et_hms(g.time), MUTED),
                 (g.symbol.clone(), TEXT),
                 (if g.sell { "SELL" } else { "BUY" }.to_string(), if g.sell { RED } else { GREEN }),
                 (fmt_size(g.shares), TEXT),
@@ -2631,6 +2724,10 @@ impl App {
         }
         let mut goto: Option<String> = None;
         let mut toggle: Option<String> = None;
+        // The + box lives in a gutter of its own to the left of the table, whatever the font's character widths are.
+        const GUTTER: f32 = 20.0;
+        egui::Frame::NONE.inner_margin(Margin { left: GUTTER as i8, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+        table_header(ui, "trades", &["TIME", "SYMBOL", "ACTION", "QTY", "PRICE", "EXCHANGE", "COMMISSION", "REALIZED P&L"], &mut widths);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if rows.is_empty() {
                 ui.label(RichText::new("No trades yet today.").font(mono(14.0)).color(MUTED));
@@ -2642,7 +2739,7 @@ impl App {
                 }
                 if let Some((key, open)) = group {
                     // The + / - box in front of the time.
-                    let r = Rect::from_min_size(top + Vec2::new(1.0, 3.0), Vec2::splat(13.0));
+                    let r = Rect::from_min_size(top + Vec2::new(-GUTTER + 2.0, 3.0), Vec2::splat(13.0));
                     let resp = ui.interact(r.expand(2.0), ui.id().with(("tradegroup", key)), Sense::click());
                     let c = if resp.hovered() { TEXT } else { MUTED };
                     let p = ui.painter();
@@ -2657,6 +2754,8 @@ impl App {
                 }
             }
         });
+        });
+        self.layout.trades_cols = widths;
         if let Some(k) = toggle {
             if !self.trades_open.remove(&k) {
                 self.trades_open.insert(k);
@@ -3185,6 +3284,8 @@ struct OrderEnv {
     last: f64,
     position: f64,
     avg: f64,
+    /// Buying power still free (None: not received yet).
+    room: Option<f64>,
 }
 
 /// "1,000", "$2.5k", "300" -> number of shares or dollars.
@@ -3268,7 +3369,7 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
         };
         let make = |side: Side, amount: Option<Amount>| -> Result<crate::orders::Plan, String> {
             let a = amount.ok_or_else(|| "Enter an amount".to_string())?;
-            plan(side, a, env.bid, env.ask, env.last, env.position, cfg)
+            plan(side, a, env.bid, env.ask, env.last, env.position, env.room, cfg)
         };
         let buy = make(Side::Buy, amount);
         let sell = make(Side::Sell, amount);
@@ -3358,8 +3459,8 @@ fn order_entry(ui: &mut Ui, st: &mut OrderUi, cfg: &mut crate::orders::OrderCfg,
                 let res = match r {
                     OrderReq::Buy => Some(buy.clone()),
                     OrderReq::Sell => Some(sell.clone()),
-                    OrderReq::SellHalf => Some(plan(Side::Sell, Amount::Fraction(0.5), env.bid, env.ask, env.last, env.position, cfg)),
-                    OrderReq::SellAll => Some(plan(Side::Sell, Amount::Fraction(1.0), env.bid, env.ask, env.last, env.position, cfg)),
+                    OrderReq::SellHalf => Some(plan(Side::Sell, Amount::Fraction(0.5), env.bid, env.ask, env.last, env.position, env.room, cfg)),
+                    OrderReq::SellAll => Some(plan(Side::Sell, Amount::Fraction(1.0), env.bid, env.ask, env.last, env.position, env.room, cfg)),
                     OrderReq::Cancel => {
                         action = Some(OrderAction::Cancel);
                         st.msg.clear();

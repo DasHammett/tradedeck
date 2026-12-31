@@ -65,10 +65,14 @@ pub enum SizeKind {
     Dollars,
     /// A percentage of the open position (for exits).
     Percent,
+    /// Dollars lost if the stop is hit (a chart bracket).
+    Risk,
 }
 
 impl SizeKind {
     pub const ALL: [SizeKind; 4] = [SizeKind::Panel, SizeKind::Shares, SizeKind::Dollars, SizeKind::Percent];
+    /// What a chart bracket can be sized by (the first is the risk set in Settings > Orders).
+    pub const DRAFT: [SizeKind; 4] = [SizeKind::Panel, SizeKind::Risk, SizeKind::Shares, SizeKind::Dollars];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -76,6 +80,7 @@ impl SizeKind {
             SizeKind::Shares => "Shares",
             SizeKind::Dollars => "Dollars",
             SizeKind::Percent => "% of position",
+            SizeKind::Risk => "Risk at the stop",
         }
     }
 }
@@ -178,6 +183,19 @@ pub fn default_keymaps(buffer: f64) -> Vec<KeyMap> {
         KeyMap { name: "Buy bracket on chart".into(), hotkey: "Ctrl+B".into(), action: Action::Draft, ..base.clone() },
         KeyMap { name: "Sell bracket on chart".into(), hotkey: "Ctrl+Shift+S".into(), action: Action::Draft, side: Side::Sell, price: Source::Bid, ..base },
     ]
+}
+
+impl KeyMap {
+    /// The size a chart bracket from this hotkey gets (`Panel` means the risk set in Settings > Orders).
+    pub fn draft_size(&self) -> crate::chart::DraftSize {
+        use crate::chart::DraftSize;
+        match self.size {
+            SizeKind::Risk => DraftSize::Risk(self.size_value),
+            SizeKind::Shares => DraftSize::Shares(self.size_value),
+            SizeKind::Dollars => DraftSize::Dollars(self.size_value),
+            SizeKind::Panel | SizeKind::Percent => DraftSize::Settings,
+        }
+    }
 }
 
 /// A key plus modifiers, written like "Ctrl+Shift+F7".
@@ -298,6 +316,7 @@ impl KeyMap {
             SizeKind::Shares => v,
             SizeKind::Dollars => v / price,
             SizeKind::Percent => if held >= 1.0 { (held * v / 100.0).max(1.0) } else { 0.0 },
+            SizeKind::Risk => if panel.0 { panel.1 / price } else { panel.1 },
         };
         if q.is_finite() { q.floor() } else { 0.0 }
     }
@@ -310,6 +329,7 @@ impl KeyMap {
             SizeKind::Shares => format!("{} shares", self.size_value),
             SizeKind::Dollars => format!("${}", self.size_value),
             SizeKind::Percent => format!("{}% of the position", self.size_value),
+            SizeKind::Risk => format!("${} risked at the stop", self.size_value),
         };
         let mut s = format!("{} {size}, {} at {} {dir} {}c", self.side.word(), self.kind.label(), self.price.label().to_lowercase(), self.offset);
         if self.kind == Kind::Trail {

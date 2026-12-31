@@ -395,7 +395,7 @@ impl EcChart {
         let dist = r2((span * 0.1).max(tk * 5.0));
         let sg = if side == Side::Buy { 1.0 } else { -1.0 };
         let entry = r2(price);
-        trade.draft = Some(Draft { symbol: symbol.to_string(), slot: 0, side, entry, stop: r2((entry - sg * dist).max(tk)), tp: r2(entry + sg * 2.0 * dist) });
+        trade.draft = Some(Draft { symbol: symbol.to_string(), slot: 0, side, entry, stop: r2((entry - sg * dist).max(tk)), tp: r2(entry + sg * 2.0 * dist), size: trade.draft_size });
         trade.armed = None;
         trade.key_wait = None;
         self.chart.drawings_mut().set_active_tool(None);
@@ -456,6 +456,7 @@ impl EcChart {
                 "buy" | "sell" => {
                     let side = if id == "buy" { Side::Buy } else { Side::Sell };
                     trade.armed = if trade.armed == Some(side) { None } else { Some(side) };
+                    trade.draft_size = crate::chart::DraftSize::Settings;
                     trade.draft = None;
                     trade.key_wait = None;
                     self.chart.drawings_mut().set_active_tool(None);
@@ -631,6 +632,10 @@ fn behind_changed(prev: &[(u64, u64)], now: &[Candle]) -> bool {
     let (Some(first), Some(prev_last)) = (now.first(), prev.last()) else { return false };
     let lo = prev[0].0.max(first.t);
     let hi = prev_last.0;
+    // The new series starts after everything the chart has: nothing in common, so it is a new series.
+    if lo > hi {
+        return true;
+    }
     let a = &prev[prev.partition_point(|p| p.0 < lo)..prev.partition_point(|p| p.0 < hi)];
     let b_from = now.partition_point(|c| c.t < lo);
     let b_to = now.partition_point(|c| c.t < hi);
@@ -797,6 +802,11 @@ mod view_tests {
 
     #[test]
     fn only_a_change_behind_the_newest_bar_counts() {
+        // no overlap at all (the window jumped past what the chart has): a reload, and no panic
+        let old: Vec<Candle> = (0..5).map(candle).collect();
+        let later: Vec<Candle> = (50..60).map(candle).collect();
+        assert!(behind_changed(&fingerprint(&old), &later));
+        assert!(!behind_changed(&fingerprint(&old[..1]), &old[..1]));
         let a: Vec<Candle> = (0..10).map(candle).collect();
         let seen = fingerprint(&a);
         assert!(!behind_changed(&seen, &a));
