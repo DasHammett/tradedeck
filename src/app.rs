@@ -173,7 +173,7 @@ fn exits_to_resize(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow],
 /// The lines to draw for `symbol`: the working legs of every bracket, and one POSITION line drawn from the actual
 /// position (its size and average cost, however it was built up: bracket, plain order, TWS). An entry that is
 /// still working has its own line; one that filled has none, the position line stands for it.
-fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], symbol: &str, position: Option<(f64, f64)>, last: f64) -> Vec<crate::chart::LiveLine> {
+fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], staged: &[Staged], symbol: &str, position: Option<(f64, f64)>, last: f64) -> Vec<crate::chart::LiveLine> {
     use crate::chart::{LegKind, LiveLine};
     let row = |id: i32| orders.iter().find(|o| o.id == id);
     let open = |id: i32| row(id).is_none_or(|o| o.open);
@@ -193,7 +193,7 @@ fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], 
             None => (0.0, 1.0),
         };
         let leg_qty = |id: i32, kind: crate::chart::LegKind| if kind == crate::chart::LegKind::Entry { b.qty } else { row(id).map(|o| o.qty).filter(|q| *q > 0.0).unwrap_or(b.qty) };
-        let mk = |id, kind, price| LiveLine { id, kind, price, entry: b.entry.1, qty: leg_qty(id, kind), side: b.side, filled: !entry_open, avg, last, dir };
+        let mk = |id, kind, price| LiveLine { id, kind, price, entry: b.entry.1, qty: leg_qty(id, kind), side: b.side, filled: !entry_open, avg, last, dir, staged: false };
         if entry_open {
             v.push(mk(b.entry.0, LegKind::Entry, b.entry.1));
         }
@@ -201,9 +201,22 @@ fn live_lines_for(brackets: &[crate::broker::BracketLegs], orders: &[OrderRow], 
             v.push(mk(l.0, k, l.1));
         }
     }
+    // Planned orders: always drawn until they are sent or discarded.
+    for st in staged.iter().filter(|s| s.req.symbol == symbol) {
+        let r = &st.req;
+        let entry = r.kind.price();
+        let mk = |id: i32, kind: LegKind, price: f64| LiveLine { id, kind, price, entry, qty: r.qty, side: r.side, filled: false, avg: 0.0, last: 0.0, dir: 1.0, staged: true };
+        v.push(mk(st.id, LegKind::Entry, entry));
+        if let Some(p) = r.target {
+            v.push(mk(st.id - 1, LegKind::Target, p));
+        }
+        if let Some(p) = r.stop {
+            v.push(mk(st.id - 2, LegKind::Stop, p));
+        }
+    }
     // The position itself: a line at its average price with its size. It has no order behind it, so it cannot be dragged.
     if let Some((qty, avg)) = position.filter(|(q, a)| q.abs() >= 1.0 && *a > 0.0) {
-        v.push(LiveLine { id: 0, kind: crate::chart::LegKind::Entry, price: avg, entry: avg, qty: qty.abs(), side: if qty > 0.0 { Side::Buy } else { Side::Sell }, filled: true, avg, last, dir: qty.signum() });
+        v.push(LiveLine { id: 0, kind: crate::chart::LegKind::Entry, price: avg, entry: avg, qty: qty.abs(), side: if qty > 0.0 { Side::Buy } else { Side::Sell }, filled: true, avg, last, dir: qty.signum(), staged: false });
     }
     v
 }
@@ -223,6 +236,13 @@ struct OrderRow {
     open: bool,
     /// The order this one hangs off (a bracket's target and stop have the entry as parent), 0 for none.
     parent: i32,
+}
+
+/// An order that is planned and waits for Transmit; `id` is the entry's (negative), the target is `id - 1`, the stop `id - 2`.
+struct Staged {
+    id: i32,
+    req: crate::broker::BracketRequest,
+    time: u64,
 }
 
 /// A cell of the Orders tab being edited (Qty or Price of a working order).
@@ -288,6 +308,10 @@ pub struct App {
     key_wait: Option<crate::keymap::KeyMap>,
     /// A hotkey order waiting for Enter (or Esc): the ticket and its description.
     key_confirm: Option<(crate::broker::BracketRequest, String)>,
+    /// Chart buys planned but not transmitted, shown at the top of the Open positions window.
+    staged: Vec<Staged>,
+    /// Ids of staged orders count down from -1 (three per order: entry, target, stop) so they never meet a TWS id.
+    stage_next: i32,
     /// Settings screen: the open category, and the keymap row whose key is being recorded.
     settings_page: SettingsPage,
     recording: Option<usize>,
@@ -353,6 +377,21 @@ impl App {
                 self.log(&format!("ORDER  #{id} not changed: {} shares already filled", fmt_size(filled)));
                 return;
             }
+            // A sell that closes a position cannot be larger than what is held (an exit of an entry that has not filled
+            // yet is sized to the entry instead).
+            let mut q = q;
+            if let Some(o) = self.orders.iter().find(|o| o.id == id).filter(|o| o.side == "SELL" && !self.cfg.orders.allow_short) {
+                let entry_open = self.orders.iter().any(|p| p.id == o.parent && o.parent != 0 && p.filled == 0.0 && p.open);
+                let held = self.positions.get(&o.symbol).map(|p| p.0).unwrap_or(0.0).max(0.0);
+                if !entry_open && q > held + 0.5 {
+                    self.log(&format!("ORDER  #{id} capped at the open quantity: {} shares", fmt_size(held)));
+                    self.ord.msg = format!("Capped at the open quantity ({})", fmt_size(held));
+                    if held < 1.0 || held <= filled {
+                        return;
+                    }
+                    q = held;
+                }
+            }
             // Raising a working buy takes more buying power: only the added shares are checked.
             if let Some(o) = self.orders.iter().find(|o| o.id == id).filter(|o| o.side == "BUY" && o.open && q > o.qty) {
                 let added = (q - o.qty) * o.limit.unwrap_or(0.0);
@@ -403,7 +442,32 @@ impl App {
         }
     }
 
+    /// Drags the line of a planned order: its entry, target or stop (the target stays beyond the entry, the stop short of it).
+    fn modify_staged(&mut self, id: i32, px: f64) {
+        let Some(st) = self.staged.iter_mut().find(|s| (0..=2).any(|k| s.id - k == id)) else { return };
+        let long = st.req.side == Side::Buy;
+        let k = st.id - id;
+        let mut entry = st.req.kind.price();
+        let (mut target, mut stop) = (st.req.target, st.req.stop);
+        match k {
+            0 => entry = px,
+            1 => target = Some(px),
+            _ => stop = Some(px),
+        }
+        let ok = target.is_none_or(|t| if long { t > entry } else { t < entry }) && stop.is_none_or(|s| if long { s < entry } else { s > entry });
+        if !ok {
+            self.log("ORDER  not moved: the target and stop must stay on either side of the entry");
+            return;
+        }
+        st.req.kind = crate::orders::EntryKind::Limit(entry);
+        st.req.target = target;
+        st.req.stop = stop;
+    }
+
     fn modify_leg(&mut self, id: i32, px: f64) {
+        if id < 0 {
+            return self.modify_staged(id, px);
+        }
         let last = self.market.last.filter(|p| *p > 0.0);
         let entry_id = self.brackets.iter().find(|b| b.entry.0 == id || b.target.is_some_and(|t| t.0 == id) || b.stop.is_some_and(|s| s.0 == id)).map(|b| b.entry.0);
         let entry_filled = entry_id.is_some_and(|e| self.orders.iter().any(|o| o.id == e && o.filled > 0.0));
@@ -510,6 +574,61 @@ impl App {
         let req = crate::broker::BracketRequest { symbol: symbol.clone(), side: Side::Sell, qty: held, kind: crate::orders::EntryKind::Limit(px), target: None, stop: None, stop_slack: self.cfg.orders.stop_slack };
         let text = format!("Sell {held} {symbol} @ {}", fmt_price(px));
         if self.cfg.orders.confirm || !self.cfg.is_paper_port() {
+            self.key_confirm = Some((req, text));
+        } else {
+            self.send_keymap(req, text);
+        }
+    }
+
+    /// Puts a buy on the list of planned orders instead of sending it.
+    fn stage(&mut self, req: crate::broker::BracketRequest) {
+        let id = self.stage_next;
+        self.stage_next -= 3;
+        self.log(&format!("ORDER  staged: {}", Self::staged_text(&req)));
+        self.ord.msg.clear();
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.staged.push(Staged { id, req, time });
+    }
+
+    fn staged_text(r: &crate::broker::BracketRequest) -> String {
+        let mut t = format!("{} {} {} {}", r.side.word(), fmt_size(r.qty), r.symbol, match r.kind {
+            crate::orders::EntryKind::Limit(p) => format!("@ {}", fmt_price(p)),
+            k => format!("@ {}", fmt_price(k.price())),
+        });
+        if let Some(s) = r.stop {
+            t += &format!(" stop {}", fmt_price(s));
+        }
+        if let Some(p) = r.target {
+            t += &format!(" target {}", fmt_price(p));
+        }
+        t
+    }
+
+    /// Sends a planned order with the size it has now. The same limits as any order apply, on the size as edited.
+    fn transmit_staged(&mut self, id: i32) {
+        let Some(i) = self.staged.iter().position(|s| s.id == id) else { return };
+        let req = self.staged[i].req.clone();
+        let o = self.cfg.orders.clone();
+        let price = req.kind.price();
+        let refuse = |app: &mut Self, e: String| {
+            app.ord.msg = e.clone();
+            app.log(&format!("ORDER  not transmitted: {e}"));
+        };
+        if self.conn != Conn::On {
+            return refuse(self, "Connect to TWS first".into());
+        }
+        if !o.enabled {
+            return refuse(self, "Order entry is off (Settings > Orders)".into());
+        }
+        if self.cfg.paper_only && !self.cfg.is_paper_port() {
+            return refuse(self, "Paper only is on and the port is not a paper port".into());
+        }
+        if req.qty > o.max_shares || req.qty * price > o.max_dollars * 1.0001 {
+            return refuse(self, format!("{} shares at {price:.2} is over the size limits (Settings > Orders)", fmt_size(req.qty)));
+        }
+        self.staged.remove(i);
+        let text = Self::staged_text(&req);
+        if !self.cfg.is_paper_port() {
             self.key_confirm = Some((req, text));
         } else {
             self.send_keymap(req, text);
@@ -631,7 +750,9 @@ impl App {
             Ok((r, qty)) => {
                 let req = crate::broker::BracketRequest { symbol: symbol.clone(), side: r.side, qty, kind: r.kind, target: r.take_profit, stop: r.stop_loss, stop_slack: o.stop_slack };
                 let text = format!("{} ({}): {} {qty} {symbol} {}", km.name, km.hotkey, r.side.word(), r.describe());
-                if o.confirm || !self.cfg.is_paper_port() {
+                if chart.is_some() && r.side == Side::Buy && o.stage_chart {
+                    self.stage(req);
+                } else if o.confirm || !self.cfg.is_paper_port() {
                     self.key_confirm = Some((req, text));
                 } else {
                     self.send_keymap(req, text);
@@ -751,6 +872,8 @@ impl App {
             ec1: crate::ecchart::EcChart::new(),
             key_wait: None,
             key_confirm: None,
+            staged: Vec::new(),
+            stage_next: -1,
             settings_page: SettingsPage::Connection,
             recording: None,
             scan_info: vec![],
@@ -1322,7 +1445,7 @@ impl App {
             order_env,
             trade_env,
             tape_data: if live { Some(self.market.tape.iter().take(120).map(|p| (p.price, p.size, p.side)).collect()) } else { None },
-            live_lines: live_lines_for(&self.brackets, &self.orders, &symbol, self.positions.get(&symbol).copied(), self.market.last.unwrap_or(0.0)),
+            live_lines: live_lines_for(&self.brackets, &self.orders, &self.staged, &symbol, self.positions.get(&symbol).copied(), self.market.last.unwrap_or(0.0)),
             symbol,
         }
     }
@@ -1509,7 +1632,12 @@ impl eframe::App for App {
                     self.modify_leg(id, px);
                 }
                 if let Some((d, qty)) = bracket_confirm {
-                    self.send_bracket(d, qty);
+                    if self.cfg.orders.stage_chart && d.side == Side::Buy {
+                        let req = crate::broker::BracketRequest { symbol: d.symbol, side: d.side, qty, kind: crate::orders::EntryKind::Limit(d.entry), stop: Some(d.stop), target: Some(d.tp), stop_slack: self.cfg.orders.stop_slack };
+                        self.stage(req);
+                    } else {
+                        self.send_bracket(d, qty);
+                    }
                 }
                 if let Some(px) = price_click {
                     self.trade.key_wait = None;
@@ -2053,6 +2181,9 @@ impl App {
             srow(ui, "Confirm each order", "Always on for a port that is not a paper port.", |ui| {
                 ui.checkbox(&mut self.edit.orders.confirm, "ask before sending");
             });
+            srow(ui, "Buys from a chart", "A buy placed with a click on a chart waits in Open positions until you press Transmit (its size can be changed there first).", |ui| {
+                ui.checkbox(&mut self.edit.orders.stage_chart, "wait for Transmit");
+            });
             srow(ui, "Short selling", "Lets a sell be larger than the position.", |ui| {
                 ui.checkbox(&mut self.edit.orders.allow_short, "allow");
             });
@@ -2449,6 +2580,8 @@ impl App {
             avg: Option<f64>,
             /// Dollars, and whether it is only what the order would make if it filled.
             pnl: Option<(f64, bool)>,
+            /// A planned order that has not been transmitted (and its target and stop lines).
+            staged: bool,
         }
         let mut widths = self.layout.book_cols;
         table_header(ui, "book", &["TIME", "SYMBOL", "ACTION", "QTY", "AVG PRICE", "P&L", ""], &mut widths);
@@ -2509,11 +2642,76 @@ impl App {
                 };
                 let k = o.kind.to_uppercase();
                 let tag = if !child { "" } else if k.starts_with("STOP") || k.starts_with("STP") { "STOP" } else { "TP" };
-                Row { id: o.id, child, open: o.open, buy, tag, symbol: o.symbol.clone(), time: o.time, qty: o.qty, filled: o.filled, limit: o.limit, status: o.status.clone(), avg, pnl }
+                Row { id: o.id, child, open: o.open, buy, tag, symbol: o.symbol.clone(), time: o.time, qty: o.qty, filled: o.filled, limit: o.limit, status: o.status.clone(), avg, pnl, staged: false }
             })
             .collect();
 
+        // Adding to a position does not add lines: the buys that have filled completely are one line for the symbol, its
+        // quantity the sum and its price the average. (A buy still working keeps its own line until it has filled.)
+        let rows: Vec<Row> = {
+            let mergeable = |r: &Row| !r.child && r.buy && !r.open && r.filled > 0.0 && r.filled >= r.qty - 0.5;
+            let mut blocks: Vec<(Row, Vec<Row>)> = Vec::new();
+            for r in rows {
+                if r.child {
+                    if let Some(b) = blocks.last_mut() {
+                        b.1.push(r);
+                    }
+                } else {
+                    blocks.push((r, Vec::new()));
+                }
+            }
+            let mut out: Vec<(Row, Vec<Row>)> = Vec::new();
+            for (r, kids) in blocks {
+                let at = if mergeable(&r) { out.iter().position(|(m, _)| mergeable(m) && m.symbol == r.symbol) } else { None };
+                match at {
+                    Some(i) => {
+                        let m = &mut out[i].0;
+                        m.avg = match (m.avg, r.avg) {
+                            (Some(a), Some(b)) => Some((a * m.filled + b * r.filled) / (m.filled + r.filled)),
+                            _ => None,
+                        };
+                        m.pnl = match (m.pnl, r.pnl) {
+                            (Some((a, _)), Some((b, _))) => Some((a + b, false)),
+                            (a, None) => a,
+                            (None, b) => b,
+                        };
+                        m.qty += r.qty;
+                        m.filled += r.filled;
+                        if r.time < m.time {
+                            m.time = r.time;
+                            m.id = r.id;
+                        }
+                        out[i].1.extend(kids);
+                    }
+                    None => out.push((r, kids)),
+                }
+            }
+            out.into_iter().flat_map(|(r, k)| std::iter::once(r).chain(k)).collect()
+        };
+
+        // Planned orders come first, newest on top, each with its target and stop under it.
+        let rows: Vec<Row> = {
+            let mut v: Vec<Row> = Vec::new();
+            for st in self.staged.iter().rev() {
+                let r = &st.req;
+                let mk = |id: i32, child: bool, buy: bool, tag: &'static str, px: f64| Row {
+                    id, child, open: false, buy, tag, symbol: r.symbol.clone(), time: st.time, qty: r.qty, filled: 0.0, limit: Some(px),
+                    status: "Planned, not sent".into(), avg: None, pnl: None, staged: !child,
+                };
+                v.push(mk(st.id, false, r.side == Side::Buy, "PLAN", r.kind.price()));
+                if let Some(p) = r.target {
+                    v.push(mk(st.id - 1, true, r.side != Side::Buy, "TP", p));
+                }
+                if let Some(p) = r.stop {
+                    v.push(mk(st.id - 2, true, r.side != Side::Buy, "STOP", p));
+                }
+            }
+            v.extend(rows);
+            v
+        };
+
         let mut cancel: Option<i32> = None;
+        let mut transmit: Option<i32> = None;
         let mut goto: Option<String> = None;
         let mut commit: Option<(i32, bool, String)> = None;
         let font = mono(14.0);
@@ -2550,7 +2748,7 @@ impl App {
                     (if d.buy { "BUY" } else { "SELL" }.to_string(), side_c),
                     (format!("{}/{}", fmt_size(d.filled), fmt_size(d.qty)), qty_c),
                     (avg_text, avg_c),
-                    (pnl_text, pnl_c),
+                    (if d.staged { String::new() } else { pnl_text }, pnl_c),
                     (String::new(), TEXT),
                 ];
                 let mut x = rect.min.x;
@@ -2599,7 +2797,7 @@ impl App {
                         if c == 2 && !d.tag.is_empty() {
                             painter.text(Pos2::new(galley.max.x + 8.0, rect.center().y), Align2::LEFT_CENTER, d.tag, mono(11.0), MUTED);
                         }
-                        let editable = d.open && ((c == 3) || (c == 4 && d.filled == 0.0 && d.limit.is_some()));
+                        let editable = (d.open || d.staged) && ((c == 3) || (c == 4 && d.filled == 0.0 && d.limit.is_some() && !d.staged));
                         if editable {
                             let r = ui.interact(cell, ui.id().with(("bookedit", d.id, c)), Sense::click());
                             if r.hovered() {
@@ -2621,8 +2819,19 @@ impl App {
                         pt.line_segment([Pos2::new(ex, rect.min.y), Pos2::new(ex, ey)], Stroke::new(1.0, MUTED));
                         pt.line_segment([Pos2::new(ex, ey), Pos2::new(ex + 6.0, ey)], Stroke::new(1.0, MUTED));
                     }
-                    // The red X that cancels a working order.
-                    if c == 6 && d.open {
+                    // A planned order: Transmit sends it.
+                    if c == 5 && d.staged {
+                        let br = Rect::from_min_size(Pos2::new(cell.min.x, rect.min.y + 2.0), Vec2::new(cell.width().min(86.0), rect.height() - 4.0));
+                        let r = ui.interact(br, ui.id().with(("booktx", d.id)), Sense::click());
+                        let fill = if r.hovered() { GREEN } else { GREEN.gamma_multiply(0.8) };
+                        pt.rect_filled(br, CornerRadius::same(4), fill);
+                        pt.text(br.center(), Align2::CENTER_CENTER, "Transmit", FontId::proportional(ui_sz(12.0)), BG);
+                        if r.on_hover_text("Send this order to TWS").clicked() {
+                            transmit = Some(d.id);
+                        }
+                    }
+                    // The red X that cancels a working order (or throws away a planned one).
+                    if c == 6 && (d.open || d.staged) {
                         let xr = Rect::from_center_size(Pos2::new(cell.min.x + 12.0, rect.center().y), Vec2::splat(16.0));
                         let r = ui.interact(xr, ui.id().with(("bookcancel", d.id)), Sense::click());
                         let hot = r.hovered();
@@ -2635,7 +2844,7 @@ impl App {
                         let st = Stroke::new(if hot { 2.2 } else { 1.8 }, RED);
                         pt.line_segment([c0 + Vec2::new(-k, -k), c0 + Vec2::new(k, k)], st);
                         pt.line_segment([c0 + Vec2::new(-k, k), c0 + Vec2::new(k, -k)], st);
-                        if r.on_hover_text("Cancel this order").clicked() {
+                        if r.on_hover_text(if d.staged { "Discard this planned order" } else { "Cancel this order" }).clicked() {
                             cancel = Some(d.id);
                         }
                     }
@@ -2646,13 +2855,26 @@ impl App {
         if let Some(sym) = goto {
             self.select_symbol(sym);
         }
-        if let Some(id) = cancel {
+        if let Some(id) = transmit {
+            self.transmit_staged(id);
+        }
+        if let Some(id) = cancel.filter(|id| *id < 0) {
+            self.staged.retain(|s| s.id != id);
+            self.log("ORDER  planned order discarded");
+        }
+        if let Some(id) = cancel.filter(|id| *id >= 0) {
             if let Some(h) = &self.handle {
                 let _ = h.commands.send(crate::broker::Command::CancelOrder(id));
             }
         }
         if let Some((id, price, text)) = commit {
             match text.trim().replace(',', ".").parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 && id < 0 => {
+                    // A planned order: only its size changes here.
+                    if let Some(st) = self.staged.iter_mut().find(|s| s.id == id) {
+                        st.req.qty = v.round().max(1.0);
+                    }
+                }
                 Ok(v) if v.is_finite() && v > 0.0 => {
                     if price {
                         let v = if v >= 1.0 { (v * 100.0).round() / 100.0 } else { (v * 10000.0).round() / 10000.0 };
@@ -2832,10 +3054,31 @@ impl App {
                     if self.log.is_empty() {
                         ui.label(RichText::new("Nothing logged yet.").font(mono(14.0)).color(MUTED));
                     }
-                    for l in &self.log {
-                        let bad = ["fail", "error", "could not", "refused", "not "].iter().any(|k| l.to_lowercase().contains(k));
-                        ui.add(egui::Label::new(RichText::new(l).font(mono(14.0)).color(if bad { AMBER } else { TEXT })).wrap());
-                    }
+                    // One read-only text box, so the text can be selected across lines and copied (Ctrl+C, Ctrl+A).
+                    let all = self.log.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+                    let mut text: &str = &all;
+                    let mut layouter = |ui: &Ui, t: &dyn egui::TextBuffer, wrap: f32| {
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = wrap;
+                        for (i, line) in t.as_str().split('\n').enumerate() {
+                            let bad = ["fail", "error", "could not", "refused", "not "].iter().any(|k| line.to_lowercase().contains(k));
+                            if i > 0 {
+                                job.append("\n", 0.0, egui::TextFormat::default());
+                            }
+                            job.append(line, 0.0, egui::TextFormat::simple(mono(14.0), if bad { AMBER } else { TEXT }));
+                        }
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    let r = ui.add_sized(
+                        ui.available_size_before_wrap(),
+                        egui::TextEdit::multiline(&mut text).font(mono(14.0)).frame(egui::Frame::NONE).desired_width(f32::INFINITY).layouter(&mut layouter),
+                    );
+                    r.context_menu(|ui| {
+                        if ui.button("Copy the whole log").clicked() {
+                            ui.ctx().copy_text(all.clone());
+                            ui.close();
+                        }
+                    });
                 });
             }
             BottomTab::Trades => self.trades_table(ui),
@@ -3841,16 +4084,16 @@ mod exit_tests {
         let orders = vec![entry, row(2, 1000.0, true), row(3, 1000.0, true)];
         let is_pos = |l: &&crate::chart::LiveLine| l.filled && l.kind == crate::chart::LegKind::Entry;
         // the bracket bought 1000 at 5.00, 500 more were added with a plain order: 1500 at 5.2
-        let lines = live_lines_for(&b, &orders, "ABCD", Some((1500.0, 5.2)), 5.3);
+        let lines = live_lines_for(&b, &orders, &[], "ABCD", Some((1500.0, 5.2)), 5.3);
         let pos: Vec<_> = lines.iter().filter(is_pos).collect();
         assert_eq!(pos.len(), 1);
         assert!((pos[0].qty - 1500.0).abs() < 1e-9 && (pos[0].price - 5.2).abs() < 1e-9);
         assert_eq!(lines.len(), 3); // position, target, stop
         // half of it sold
-        let lines = live_lines_for(&b, &orders, "ABCD", Some((750.0, 5.2)), 5.3);
+        let lines = live_lines_for(&b, &orders, &[], "ABCD", Some((750.0, 5.2)), 5.3);
         assert!((lines.iter().find(is_pos).unwrap().qty - 750.0).abs() < 1e-9);
         // an entry that is still working shows next to the position
         let orders = vec![row(1, 1000.0, true), row(2, 1000.0, true), row(3, 1000.0, true)];
-        assert_eq!(live_lines_for(&b, &orders, "ABCD", Some((200.0, 5.0)), 5.3).len(), 4);
+        assert_eq!(live_lines_for(&b, &orders, &[], "ABCD", Some((200.0, 5.0)), 5.3).len(), 4);
     }
 }

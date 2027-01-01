@@ -60,6 +60,8 @@ pub struct OrderCfg {
     pub allow_short: bool,
     /// Immediate-or-cancel instead of a day order.
     pub ioc: bool,
+    /// A buy placed with a click on a chart waits in the Open positions window until Transmit is pressed.
+    pub stage_chart: bool,
     pub mode: SizeMode,
     pub shares: f64,
     pub dollars: f64,
@@ -67,7 +69,7 @@ pub struct OrderCfg {
 
 impl Default for OrderCfg {
     fn default() -> Self {
-        Self { enabled: false, confirm: true, max_shares: 5000.0, max_dollars: 10_000.0, offset: 0.02, risk_dollars: 50.0, stop_slack: 0.05, passive: false, allow_short: false, ioc: false, mode: SizeMode::Shares, shares: 100.0, dollars: 1000.0 }
+        Self { enabled: false, confirm: true, max_shares: 5000.0, max_dollars: 10_000.0, offset: 0.02, risk_dollars: 50.0, stop_slack: 0.05, passive: false, allow_short: false, ioc: false, stage_chart: true, mode: SizeMode::Shares, shares: 100.0, dollars: 1000.0 }
     }
 }
 

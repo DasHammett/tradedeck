@@ -139,6 +139,8 @@ pub struct LiveLine {
     pub avg: f64,
     pub last: f64,
     pub dir: f64,
+    /// A planned order that has not been sent to TWS: drawn dimmed and dotted, labelled PLAN.
+    pub staged: bool,
 }
 
 pub struct ChartCtl<'a> {
@@ -771,6 +773,8 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
             LegKind::Target => TARGET_COL,
             LegKind::Stop => STOP_COL,
         };
+        // A planned order keeps its colour but dimmed, with dotted lines and a dashed box.
+        let col = if l.staged { col.gamma_multiply(0.55) } else { col };
         if movable {
             let hit = Rect::from_min_max(Pos2::new(plot.min.x, yy - 5.0), Pos2::new(plot.max.x, yy + 5.0));
             let r = ui.interact(hit, drag_id.with("hit"), Sense::drag());
@@ -794,11 +798,14 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
             }
         }
         let yy = y(price);
-        let name = match l.kind {
-            LegKind::Entry if l.filled => "POSITION",
-            LegKind::Entry => if long { "BUY" } else { "SELL" },
-            LegKind::Target => "TARGET",
-            LegKind::Stop => "STOP",
+        let name = match (l.kind, l.staged) {
+            (LegKind::Entry, _) if l.filled => "POSITION",
+            (LegKind::Entry, false) => if long { "BUY" } else { "SELL" },
+            (LegKind::Entry, true) => if long { "PLAN BUY" } else { "PLAN SELL" },
+            (LegKind::Target, false) => "TARGET",
+            (LegKind::Target, true) => "PLAN TARGET",
+            (LegKind::Stop, false) => "STOP",
+            (LegKind::Stop, true) => "PLAN STOP",
         };
         // What the position is worth now and what this order would make if it filled, against the average cost.
         let (avg, dir) = if l.avg > 0.0 { (l.avg, l.dir) } else { (l.entry, if long { 1.0 } else { -1.0 }) };
@@ -830,10 +837,11 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
                 }
             }
         }
+        let (dash, step) = if l.staged { (2.0, 7.0) } else { (6.0, 10.0) };
         let mut x = plot.min.x;
         while x < plot.max.x {
-            pc.line_segment([Pos2::new(x, yy), Pos2::new((x + 6.0).min(plot.max.x), yy)], Stroke::new(1.3, col));
-            x += 10.0;
+            pc.line_segment([Pos2::new(x, yy), Pos2::new((x + dash).min(plot.max.x), yy)], Stroke::new(1.3, col));
+            x += step;
         }
         let tag = Rect::from_center_size(Pos2::new(tag_x, yy), Vec2::new(52.0, 18.0));
         p.rect_filled(tag, CornerRadius::same(3), col);
@@ -852,7 +860,12 @@ pub fn draw_live(ui: &mut Ui, p: &egui::Painter, pc: &egui::Painter, plot: Rect,
         let top = top.clamp(plot.min.y + 2.0, (plot.max.y - size.y - 2.0).max(plot.min.y + 2.0));
         let box_r = Rect::from_min_size(Pos2::new(plot.min.x + 8.0, top), size);
         pc.rect_filled(box_r, CornerRadius::same(4), CARD);
-        pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
+        if l.staged {
+            let (a, b) = (box_r.min, box_r.max);
+            pc.extend(egui::Shape::dashed_line(&[a, Pos2::new(b.x, a.y), b, Pos2::new(a.x, b.y), a], Stroke::new(1.0, col), 4.0, 3.0));
+        } else {
+            pc.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0, col), StrokeKind::Inside);
+        }
         let mut tx = box_r.min.x + 6.0;
         for (g, c) in galleys {
             let gw = g.size().x;
